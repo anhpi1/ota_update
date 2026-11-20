@@ -16,7 +16,8 @@
 typedef enum {
     serota_OK = 0,
     serota_ERROR,
-    serota_BUSY
+    serota_BUSY,
+    serota_SEND
 } serota_Status;
 
 typedef enum {

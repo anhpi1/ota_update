@@ -52,10 +52,10 @@ static void appstart_OtaLoop(void *argument)
             const serota_Packet *pkt = (const serota_Packet *)rx_buffer;
 
             /* Xử lý gói tin và tạo gói tin phản hồi (ACK / NACK) */
-            (void)serota_ProcessPacket(pkt, &feedback, 5000);
+            serota_Status ota_stat = serota_ProcessPacket(pkt, &feedback, 5000);
 
-            /* Nếu không phải Silent Drop (CRC lỗi) thì gửi phản hồi cho Master */
-            if (feedback.header.type == serota_MSG_ACK || feedback.header.type == serota_MSG_NACK)
+            /* Chỉ gửi phản hồi khi serota yêu cầu gửi (feedback đã được điền ACK / NACK) */
+            if (ota_stat == serota_SEND)
             {
                 drvuart_Transmit(&uartHandleOTA, (const uint8_t *)&feedback, sizeof(serota_Packet), 1000);
             }

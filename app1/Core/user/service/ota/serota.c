@@ -242,22 +242,18 @@ serota_Status serota_ProcessPrepareUpdate(const uint32_t *data, uint16_t length,
 serota_Status serota_ProcessPacket(const serota_Packet *packet, serota_Packet *feedback, uint32_t timeout)
 {
     serota_Status status = serota_OK;
-    //kiểm tra cơ bản
-    if (packet == NULL) return serota_ERROR;
+    /* 1. Kiểm tra cơ bản & khuôn dạng -> lỗi thì trả ERROR (không gửi phản hồi) */
+    if (packet == NULL || feedback == NULL) return serota_ERROR;
     if (packet->header.version != 1) return serota_ERROR;
     if (serota_CheckHealth() != serota_OK) return serota_ERROR;
     if (packet->header.length > SEROTA_MAX_LENGTH_DATA_WORDS) return serota_ERROR;
-    if (feedback == NULL) return serota_ERROR;
+    if (packet->header.authen == 0U) return serota_ERROR;
 
-    /* Đang có phiên hoạt động mà nhận gói lệch mã phiên -> từ chối gói lạ, giữ nguyên phiên hiện tại */
-    if (serota_machine_state != serota_STATE_IDLE && packet->header.authen != serota_session_id) {
-        feedback->header.version    = 1;
-        feedback->header.type       = serota_MSG_NACK;
-        feedback->header.length     = 0;
-        feedback->header.authen     = packet->header.authen;
-        feedback->header.pack_index = packet->header.pack_index;
-        feedback->crc               = 0;
-        return serota_ERROR;
+    /* 2. Lọc gói lạ theo trạng thái phiên -> trả ERROR (im lặng, không hủy phiên đang chạy) */
+    if (serota_machine_state == serota_STATE_IDLE) {
+        if (packet->header.type != serota_MSG_PREPARE_UPDATE) return serota_ERROR;
+    } else {
+        if (packet->header.authen != serota_session_id) return serota_ERROR;
     }
 
     if (packet->header.length > 0){
@@ -266,25 +262,23 @@ serota_Status serota_ProcessPacket(const serota_Packet *packet, serota_Packet *f
         
         if (drvcrc_CaculateCRC(packet->data, packet->header.length, &serota_crc, timeout) != drvcrc_OK) return serota_ERROR;
     
-        if(serota_crc != packet->crc) status = serota_ERROR;
+        if (serota_crc != packet->crc) {
+            if (serota_machine_state == serota_STATE_IDLE) return serota_ERROR;
+            status = serota_ERROR;
+        }
         else {
             switch (packet->header.type) {
                 case serota_MSG_PREPARE_UPDATE:
-                    if (packet->header.authen == 0U) {
-                        status = serota_ERROR;
-                    } else {
-                        status = serota_ProcessPrepareUpdate(packet->data, packet->header.length, timeout);
-                        if (status == serota_OK) {
-                            serota_session_id = packet->header.authen;
-                        }
+                    status = serota_ProcessPrepareUpdate(packet->data, packet->header.length, timeout);
+                    if (status == serota_OK) {
+                        serota_session_id = packet->header.authen;
                     }
                     break;
                 case serota_MSG_DATA:
                     status = serota_ProcessUpdate(packet->data, packet->header.length, packet->header.pack_index, timeout);
                     break;
                 default:
-                    status = serota_ERROR;
-                    break;
+                    return serota_ERROR;
             }
         }
     } else {
@@ -296,8 +290,7 @@ serota_Status serota_ProcessPacket(const serota_Packet *packet, serota_Packet *f
                 status = serota_ProcessReboot(timeout);
                 break;
             default:
-                status = serota_ERROR;
-                break;
+                return serota_ERROR;
         }
     }
 
@@ -320,7 +313,7 @@ serota_Status serota_ProcessPacket(const serota_Packet *packet, serota_Packet *f
     feedback->crc               = 0; // hoặc CRC nếu quy ước
 
 
-    return status;
+    return serota_SEND;
 }
 
 /* =========================================================================
