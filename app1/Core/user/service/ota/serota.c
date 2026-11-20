@@ -19,12 +19,15 @@ static serota_ReceiveFunc serota_Receive = NULL;
 static uint8_t serota_machine_state = serota_STATE_IDLE;
 static serota_UpdateInfo serota_update_info;
 static uint32_t serota_index_packet = 0; // Địa chỉ hiện tại trong Flash để ghi dữ liệu OTA
+static uint32_t serota_session_id = 0;
 
 /* ================= Quản lý phiên Master ================= */
 static uint8_t            serota_master_state       = serota_MASTER_IDLE;
 static serota_UpdateInfo  serota_master_update_info;
 static uint32_t           serota_master_index       = 0;
 static const uint32_t    *serota_master_src_addr    = NULL;
+static uint32_t           serota_master_session_id  = 0;
+static uint32_t           serota_master_session_seq = 0;
 
 
 
@@ -178,30 +181,57 @@ serota_Status serota_ProcessUpdate(const uint32_t *data, uint16_t length, uint32
 serota_Status serota_ProcessPrepareUpdate(const uint32_t *data, uint16_t length, uint32_t timeout)
 {
     serota_Status status = serota_OK;
+    // kiểm tra cơ bản và sao chép thông tin phiên
     if (data == NULL || length != (sizeof(serota_UpdateInfo)/4)) return serota_ERROR;
     if (serota_CheckHealth() != serota_OK) return serota_ERROR;
     if (serota_machine_state != serota_STATE_IDLE) return serota_ERROR;
     memset(&serota_update_info, 0, sizeof(serota_update_info));
     memcpy(&serota_update_info, data, sizeof(serota_update_info));
 
-    if(serota_update_info.sector_update < 5 ) return serota_ERROR;
-    if(serota_update_info.total_packets > SEROTA_MAX_PACKET_INDEX) return serota_ERROR;
-    if(serota_update_info.total_packets == 0) return serota_ERROR;
+    // kiểm tra Sector đích, ánh xạ Sector Metadata và lấy thông tin Sector App
+    uint8_t meta_sector = 0;
+    if (serota_update_info.sector_update == 5) {
+        meta_sector = 1;
+    } else if (serota_update_info.sector_update == 6) {
+        meta_sector = 2;
+    } else {
+        return serota_ERROR;
+    }
     drvflash_SectorInfo s_info;
     if(drvflash_GetSectorInfo(serota_update_info.sector_update, &s_info) != drvflash_OK) return serota_ERROR;
 
+
+    //kiểm tra kích thước firmware
     if(serota_update_info.total_size > s_info.size) return serota_ERROR;
     if(serota_update_info.total_size == 0) return serota_ERROR;
     if(serota_update_info.total_size % 4 != 0) return serota_ERROR; 
 
-    drvflash_Unlock(serota_update_info.sector_update, timeout);
-    drvflash_Erase(serota_update_info.sector_update, timeout);
+    // kiểm tra hợp lệ của số lượng gói tin DATA
+    if(serota_update_info.total_packets > SEROTA_MAX_PACKET_INDEX) return serota_ERROR;
+    if(serota_update_info.total_packets == 0) return serota_ERROR;
+    uint32_t expected_packets = (serota_update_info.total_size + (SEROTA_MAX_LENGTH_DATA - 1U)) / SEROTA_MAX_LENGTH_DATA;
+    if (serota_update_info.total_packets != expected_packets) return serota_ERROR;
+
+
 
     /* Xóa sạch Sector Metadata của Slot đích về 0xFF (STATE_ERASED) để chống rủi ro mất điện giữa chừng */
-    uint8_t meta_sector = (serota_update_info.sector_update == 5) ? 1 : 2;
-    if (drvflash_Unlock(meta_sector, timeout) == drvflash_OK) {
-        drvflash_Erase(meta_sector, timeout);
+    if (drvflash_Unlock(serota_update_info.sector_update, timeout) != drvflash_OK) {
+        return serota_ERROR;
+    }
+    if (drvflash_Unlock(meta_sector, timeout) != drvflash_OK) {
+        drvflash_Lock(serota_update_info.sector_update);
+        return serota_ERROR;
+    }
+    if (drvflash_Erase(meta_sector, timeout) != drvflash_OK) {
         drvflash_Lock(meta_sector);
+        drvflash_Lock(serota_update_info.sector_update);
+        return serota_ERROR;
+    }
+    drvflash_Lock(meta_sector);
+
+    if (drvflash_Erase(serota_update_info.sector_update, timeout) != drvflash_OK) {
+        drvflash_Lock(serota_update_info.sector_update);
+        return serota_ERROR;
     }
 
     serota_machine_state = serota_STATE_PREPARE;
@@ -212,11 +242,23 @@ serota_Status serota_ProcessPrepareUpdate(const uint32_t *data, uint16_t length,
 serota_Status serota_ProcessPacket(const serota_Packet *packet, serota_Packet *feedback, uint32_t timeout)
 {
     serota_Status status = serota_OK;
+    //kiểm tra cơ bản
     if (packet == NULL) return serota_ERROR;
     if (packet->header.version != 1) return serota_ERROR;
     if (serota_CheckHealth() != serota_OK) return serota_ERROR;
     if (packet->header.length > SEROTA_MAX_LENGTH_DATA_WORDS) return serota_ERROR;
     if (feedback == NULL) return serota_ERROR;
+
+    /* Đang có phiên hoạt động mà nhận gói lệch mã phiên -> từ chối gói lạ, giữ nguyên phiên hiện tại */
+    if (serota_machine_state != serota_STATE_IDLE && packet->header.authen != serota_session_id) {
+        feedback->header.version    = 1;
+        feedback->header.type       = serota_MSG_NACK;
+        feedback->header.length     = 0;
+        feedback->header.authen     = packet->header.authen;
+        feedback->header.pack_index = packet->header.pack_index;
+        feedback->crc               = 0;
+        return serota_ERROR;
+    }
 
     if (packet->header.length > 0){
 
@@ -228,7 +270,14 @@ serota_Status serota_ProcessPacket(const serota_Packet *packet, serota_Packet *f
         else {
             switch (packet->header.type) {
                 case serota_MSG_PREPARE_UPDATE:
-                    status = serota_ProcessPrepareUpdate(packet->data, packet->header.length, timeout);
+                    if (packet->header.authen == 0U) {
+                        status = serota_ERROR;
+                    } else {
+                        status = serota_ProcessPrepareUpdate(packet->data, packet->header.length, timeout);
+                        if (status == serota_OK) {
+                            serota_session_id = packet->header.authen;
+                        }
+                    }
                     break;
                 case serota_MSG_DATA:
                     status = serota_ProcessUpdate(packet->data, packet->header.length, packet->header.pack_index, timeout);
@@ -260,6 +309,7 @@ serota_Status serota_ProcessPacket(const serota_Packet *packet, serota_Packet *f
         }
         serota_machine_state = serota_STATE_IDLE;
         serota_index_packet = 0;
+        serota_session_id = 0;
     }
 
     feedback->header.version    = 1;
@@ -281,11 +331,18 @@ static serota_Status serota_MasterProcessPrepare(serota_Packet *next_packet)
     if (next_packet == NULL) return serota_ERROR;
     if (serota_master_state != serota_MASTER_IDLE) return serota_ERROR;
 
+    serota_master_session_seq++;
+    uint32_t new_id = (0x55AA0000U ^ HAL_GetTick()) + serota_master_session_seq;
+    if (new_id == 0U || new_id == serota_master_session_id) {
+        new_id = (new_id + 1U != 0U) ? (new_id + 1U) : 1U;
+    }
+    serota_master_session_id = new_id;
+
     memset(next_packet, 0, sizeof(serota_Packet));
     next_packet->header.version    = 1;
     next_packet->header.type       = serota_MSG_PREPARE_UPDATE;
     next_packet->header.length     = sizeof(serota_UpdateInfo) / 4; // 11 words
-    next_packet->header.authen     = 0x55AA0001;
+    next_packet->header.authen     = serota_master_session_id;
     next_packet->header.pack_index = 0;
 
     memcpy(next_packet->data, &serota_master_update_info, sizeof(serota_UpdateInfo));
@@ -369,7 +426,7 @@ static serota_Status serota_MasterProcessData(serota_Packet *next_packet)
     next_packet->header.version    = 1;
     next_packet->header.type       = serota_MSG_DATA;
     next_packet->header.length     = words;
-    next_packet->header.authen     = 0x55AA0001;
+    next_packet->header.authen     = serota_master_session_id;
     next_packet->header.pack_index = serota_master_index;
 
     const uint32_t *p_src = (const uint32_t *)((const uint8_t *)serota_master_src_addr + offset);
@@ -398,7 +455,7 @@ static serota_Status serota_MasterProcessEnd(serota_Packet *next_packet)
     next_packet->header.version    = 1;
     next_packet->header.type       = serota_MSG_END_UPDATE;
     next_packet->header.length     = 0;
-    next_packet->header.authen     = 0x55AA0001;
+    next_packet->header.authen     = serota_master_session_id;
     next_packet->header.pack_index = serota_master_update_info.total_packets;
     next_packet->crc               = 0;
 
@@ -415,7 +472,7 @@ static serota_Status serota_MasterProcessReboot(serota_Packet *next_packet)
     next_packet->header.version    = 1;
     next_packet->header.type       = serota_MSG_REBOOT;
     next_packet->header.length     = 0;
-    next_packet->header.authen     = 0x55AA0001;
+    next_packet->header.authen     = serota_master_session_id;
     next_packet->header.pack_index = 0;
     next_packet->crc               = 0;
 
@@ -435,7 +492,9 @@ serota_Status serota_ProcessPacketMaster(const serota_Packet *feedback, serota_P
     }
     /* 1. Xử lý bước REBOOT: Slave đã reboot (hoặc trả ACK) -> Hoàn tất phiên */
     else if (serota_master_state == serota_MASTER_REBOOT) {
-        if (feedback != NULL && feedback->header.type == serota_MSG_NACK) {
+        if (feedback != NULL &&
+            feedback->header.authen == serota_master_session_id &&
+            feedback->header.type == serota_MSG_NACK) {
             status = serota_ERROR;
         } else {
             serota_master_state = serota_MASTER_IDLE; // Xong phiên, đưa về IDLE
@@ -444,7 +503,9 @@ serota_Status serota_ProcessPacketMaster(const serota_Packet *feedback, serota_P
         }
     }
     /* 2. Với các bước trước đó: Nếu timeout (feedback == NULL) hoặc nhận NACK -> Báo lỗi */
-    else if (feedback == NULL || feedback->header.type != serota_MSG_ACK) {
+    else if (feedback == NULL ||
+             feedback->header.type != serota_MSG_ACK ||
+             feedback->header.authen != serota_master_session_id) {
         status = serota_ERROR;
     }
     /* 3. Phân luồng Dispatcher gọi hàm con tương ứng */
