@@ -269,6 +269,15 @@ def emit_bridge_header(
         "",
     ]
 
+    if defines:
+        for d in sorted(defines):
+            if "=" in d:
+                k, v = d.split("=", 1)
+                lines.append(f"#define {k} {v}")
+            else:
+                lines.append(f"#define {d}")
+        lines.append("")
+
     if var_entries:
         inc_headers: list[str] = []
         for item in var_entries:
@@ -293,15 +302,6 @@ def emit_bridge_header(
     if builtin_decls:
         lines.extend(["#include <stddef.h>", "#include <string.h>", ""])
         lines.extend(builtin_decls)
-        lines.append("")
-
-    if defines:
-        for d in sorted(defines):
-            if "=" in d:
-                k, v = d.split("=", 1)
-                lines.append(f"#define {k} {v}")
-            else:
-                lines.append(f"#define {d}")
         lines.append("")
 
     lines.extend([f"#endif /* {guard_name} */", ""])
