@@ -91,8 +91,10 @@ def run_phase2a_call(preset: str = "Debug") -> None:
     app_syms_by_obj = scan_obj_symbols(app_non_bridge)
 
     defined_ser_objs: set[str] = set()
+    defined_ser_strong: set[str] = set()
     for w_set, t_set in rt_syms_by_obj.values():
         defined_ser_objs |= w_set | t_set
+        defined_ser_strong |= t_set
 
     defined_app_objs: set[str] = set()
     for w_set, t_set in app_syms_by_obj.values():
@@ -115,11 +117,15 @@ def run_phase2a_call(preset: str = "Debug") -> None:
     existing_app_stub_names = {s["name"] for s in app_stubs}
     existing_ser_stub_names = {s["name"] for s in ser_stubs}
 
-    # 2A.1: App (.obj) -> Service (.obj)
+    # 2A.1: App (.obj) -> Service (.obj) + xuat day du toan bo ham public (T) cua Service
+    def _is_exportable_ser_func(sym: str) -> bool:
+        return not sym.startswith(("__ser_", "__app_", "__wrap_", "Boot_"))
+
+    ser_export_syms = (app_to_ser_obj & defined_ser_objs) | {
+        sym for sym in defined_ser_strong if _is_exportable_ser_func(sym)
+    }
     call_2a1 = sorted(
-        sym
-        for sym in app_to_ser_obj
-        if sym in defined_ser_objs and sym not in existing_app_def_keys
+        sym for sym in ser_export_syms if sym not in existing_app_def_keys
     )
     for f in call_2a1:
         app_call_sym = f"__app_call_{f}"
