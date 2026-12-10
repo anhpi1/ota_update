@@ -362,16 +362,20 @@ def emit_bridge_cmake(
         lines.append("")
 
     if app_defines and app_sources:
-        defs_str = ";".join(app_defines)
-        lines.append("# Dinh tuyen macro -D phia App (theo tung file nguon)")
-        lines.append(f'set(_BRIDGE_APP_DEFS "{defs_str}")')
-        for item in app_sources:
-            lines.append(
-                f'set_source_files_properties("{item["active_source"]}" '
-                f'TARGET_DIRECTORY {item["target"]} '
-                f'PROPERTIES COMPILE_DEFINITIONS "${{_BRIDGE_APP_DEFS}}")'
-            )
-        lines.append("")
+        asm_app_sources = [
+            item for item in app_sources if not item["active_source"].lower().endswith(".c")
+        ]
+        if asm_app_sources:
+            defs_str = ";".join(app_defines)
+            lines.append("# Dinh tuyen macro -D phia App (chi cho file ASM .s/.S)")
+            lines.append(f'set(_BRIDGE_APP_DEFS "{defs_str}")')
+            for item in asm_app_sources:
+                lines.append(
+                    f'set_source_files_properties("{item["active_source"]}" '
+                    f'TARGET_DIRECTORY {item["target"]} '
+                    f'PROPERTIES COMPILE_DEFINITIONS "${{_BRIDGE_APP_DEFS}}")'
+                )
+            lines.append("")
 
     if link_flags:
         lines.append("# Phase 2B: -Wl,--wrap cho ham thu vien .a")
@@ -504,7 +508,7 @@ def emit_all_bridge_files(
         ser_sources,
         app_sources,
         ser_defines,
-        [],
+        app_defines,
         link_flags,
         ser_inc,
         app_inc,
