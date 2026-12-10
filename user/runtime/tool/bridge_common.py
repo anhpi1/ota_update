@@ -278,6 +278,10 @@ def emit_bridge_header(
                 lines.append(f"#define {d}")
         lines.append("")
 
+    if var_entries or builtin_decls:
+        lines.append("#ifndef __ASSEMBLER__")
+        lines.append("")
+
     if var_entries:
         inc_headers: list[str] = []
         for item in var_entries:
@@ -302,6 +306,10 @@ def emit_bridge_header(
     if builtin_decls:
         lines.extend(["#include <stddef.h>", "#include <string.h>", ""])
         lines.extend(builtin_decls)
+        lines.append("")
+
+    if var_entries or builtin_decls:
+        lines.append("#endif /* !__ASSEMBLER__ */")
         lines.append("")
 
     lines.extend([f"#endif /* {guard_name} */", ""])
@@ -402,12 +410,10 @@ def emit_bridge_cmake(
 
     if app_include_headers and app_sources:
         opts = ";".join(f"-include;{h}" for h in app_include_headers)
-        lines.append("# Ep nap header cau noi phia App")
+        lines.append("# Ep nap header cau noi phia App (ca .c va .s)")
         lines.append(f'set(_BRIDGE_APP_INC_OPTS "{opts}")')
         for item in app_sources:
             src = item["active_source"]
-            if not src.lower().endswith(".c"):
-                continue
             lines.append(
                 f'set_source_files_properties("{src}" '
                 f'TARGET_DIRECTORY {item["target"]} '
@@ -508,7 +514,7 @@ def emit_all_bridge_files(
         ser_sources,
         app_sources,
         ser_defines,
-        app_defines,
+        [],
         link_flags,
         ser_inc,
         app_inc,
