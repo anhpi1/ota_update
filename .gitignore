@@ -1,32 +1,16 @@
-# Ignore all by default
-/*
-.*
+# Bo qua tat ca mac dinh
+*
 
-# Whitelist root readme and gitignore
-!/.gitignore
-!/readme.md
-!/README.md
+# Chi giu lai cac tep/thu muc can thiet
+!.gitignore
+!readme.md
+!serial_server.py
+!user/
+!user/**
 
-# Whitelist app1/Core/user
-!/app1/
-/app1/*
-/app1/.*
-!/app1/Core/
-/app1/Core/*
-/app1/Core/.*
-!/app1/Core/user/
-
-# Whitelist app2/Core/user
-!/app2/
-/app2/*
-/app2/.*
-!/app2/Core/
-/app2/Core/*
-/app2/Core/.*
-!/app2/Core/user/
-
-# Explicitly ignore IDE settings
-.settings/
-.vscode/
-
+# Bo qua cac tep sinh tu dong trong user/
+user/custom.ld
 user/runtime/bridge/
+user/runtime/runtime_config_guard.h
+**/__pycache__/
+*.pyc
