@@ -89,22 +89,61 @@ def patch_asm_weak_defs(text: str, symbols: list[str], orig_prefix: str) -> tupl
     return text, missing
 
 
+def patch_c_undef_guards(
+    text: str, define_map: dict[str, str]
+) -> tuple[str, list[str]]:
+    if not define_map:
+        return text, []
+
+    guarded: list[str] = []
+    pat_undef = re.compile(
+        r"^([ \t]*#[ \t]*undef[ \t]+([A-Za-z_]\w*)\b[^\r\n]*)", re.MULTILINE
+    )
+
+    def _replace(match: re.Match[str]) -> str:
+        line = match.group(1)
+        sym = match.group(2)
+        target = define_map.get(sym)
+        if not target:
+            return line
+        guarded.append(sym)
+        return f"{line}\n#ifndef {sym}\n#define {sym} {target}\n#endif"
+
+    new_text = pat_undef.sub(_replace, text)
+    return new_text, guarded
+
+
+def file_has_matching_undef(src_path: Path, define_map: dict[str, str]) -> bool:
+    if not define_map or src_path.suffix.lower() in (".s", ".asm"):
+        return False
+    raw_text = src_path.read_text(encoding="utf-8", errors="replace")
+    pat_undef = re.compile(r"^[ \t]*#[ \t]*undef[ \t]+([A-Za-z_]\w*)\b", re.MULTILINE)
+    return any(m.group(1) in define_map for m in pat_undef.finditer(raw_text))
+
+
 def generate_patched_source(
     src_path: Path,
     gen_path: Path,
     symbols: list[str],
     orig_prefix: str,
-) -> list[str]:
+    define_map: dict[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
     raw_text = src_path.read_text(encoding="utf-8", errors="replace")
     suffix = src_path.suffix.lower()
+    guarded: list[str] = []
     if suffix in (".s", ".asm"):
         patched, missing = patch_asm_weak_defs(raw_text, symbols, orig_prefix)
     else:
-        patched, missing = patch_c_weak_defs(raw_text, symbols, orig_prefix)
+        if symbols:
+            patched, missing = patch_c_weak_defs(raw_text, symbols, orig_prefix)
+        else:
+            patched, missing = raw_text, []
+        if define_map:
+            patched, guarded = patch_c_undef_guards(patched, define_map)
 
     gen_path.parent.mkdir(parents=True, exist_ok=True)
     gen_path.write_text(patched, encoding="utf-8")
-    return missing
+    return missing, guarded
 
 
 def run_phase1_weak(preset: str = "Debug") -> None:
@@ -170,20 +209,27 @@ def run_phase1_weak(preset: str = "Debug") -> None:
         app_defines.append(f"{f}={app_sym}")
         ser_defines.append(f"{f}={ser_sym}")
 
-    # Copy + patch các file nguồn Service chứa weak 1A
+    ser_define_map = dict(d.split("=", 1) for d in ser_defines)
+    app_define_map = dict(d.split("=", 1) for d in app_defines)
+
+    # Copy + patch các file nguồn Service chứa weak 1A hoặc #undef trùng tên đổi
     weak_1a_set = set(weak_1a)
     missing_total: list[str] = []
+    undef_guarded_total: list[str] = []
     for obj_path in runtime_objs:
         info = ninja_map.get(obj_path.resolve())
         if not info:
             continue
         file_weaks = sorted(rt_syms_by_obj[obj_path.resolve()][0] & weak_1a_set)
-        if not file_weaks:
-            continue
         orig_src = Path(info["source"])
+        if not file_weaks and not file_has_matching_undef(orig_src, ser_define_map):
+            continue
         gen_src = gen_root / info["rel_source"]
-        missing = generate_patched_source(orig_src, gen_src, file_weaks, "__ser_orig_")
+        missing, guarded = generate_patched_source(
+            orig_src, gen_src, file_weaks, "__ser_orig_", ser_define_map
+        )
         missing_total.extend(f"{info['rel_source']}:{s}" for s in missing)
+        undef_guarded_total.extend(f"{info['rel_source']}:{s}" for s in guarded)
         gen_cmake = to_cmake_path(gen_src)
         swapped_by_orig[info["source"]] = gen_cmake
         swapped_sources.append(
@@ -194,19 +240,22 @@ def run_phase1_weak(preset: str = "Debug") -> None:
             }
         )
 
-    # Copy + patch các file nguồn App chứa weak 1B
+    # Copy + patch các file nguồn App chứa weak 1B hoặc #undef trùng tên đổi
     weak_1b_set = set(weak_1b)
     for obj_path in app_objs:
         info = ninja_map.get(obj_path.resolve())
         if not info:
             continue
         file_weaks = sorted(app_syms_by_obj[obj_path.resolve()][0] & weak_1b_set)
-        if not file_weaks:
-            continue
         orig_src = Path(info["source"])
+        if not file_weaks and not file_has_matching_undef(orig_src, app_define_map):
+            continue
         gen_src = gen_root / info["rel_source"]
-        missing = generate_patched_source(orig_src, gen_src, file_weaks, "__app_orig_")
+        missing, guarded = generate_patched_source(
+            orig_src, gen_src, file_weaks, "__app_orig_", app_define_map
+        )
         missing_total.extend(f"{info['rel_source']}:{s}" for s in missing)
+        undef_guarded_total.extend(f"{info['rel_source']}:{s}" for s in guarded)
         gen_cmake = to_cmake_path(gen_src)
         swapped_by_orig[info["source"]] = gen_cmake
         swapped_sources.append(
@@ -258,8 +307,11 @@ def run_phase1_weak(preset: str = "Debug") -> None:
 
     print(
         f"[PHASE1] Hoan tat weak bridge: 1A(Service)={len(weak_1a)}, "
-        f"1B(App)={len(weak_1b)}, file patch={len(swapped_sources)}"
+        f"1B(App)={len(weak_1b)}, file patch={len(swapped_sources)}, "
+        f"undef_guard={len(undef_guarded_total)}"
     )
+    for g in undef_guarded_total:
+        print(f"  [UNDEF_GUARD] {g}")
     if missing_total:
         print(f"[WARN] Khong tim thay dinh nghia weak de patch ({len(missing_total)}):")
         for m in missing_total:

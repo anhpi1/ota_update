@@ -1,8 +1,8 @@
 import sys
 
-from bridge_common import STATE_PATH, clean_bridge_for_factory
-from build_project import build_project
-from extract_symbols import extract_symbols
+from bridge_common import STATE_PATH, clean_bridge_for_factory, load_state, scan_obj_symbols
+from build_project import build_project, get_build_dir
+from extract_symbols import collect_objs_from_map, extract_symbols
 from gen_config_guard import generate_config_guard
 from gen_linker import copy_linker_template, populate_custom_ld, toggle_app_slot
 from phase1_weak import run_phase1_weak
@@ -20,6 +20,39 @@ def run_setup() -> None:
     print("--- [SETUP] Build quet thanh phan Service ---")
     build_project("Debug", reconfigure=True)
     populate_custom_ld("Debug")
+
+
+def verify_renamed_symbols(preset: str = "Debug") -> None:
+    state = load_state()
+    build_dir = get_build_dir(preset)
+    runtime_objs, app_objs = collect_objs_from_map(build_dir)
+
+    rt_syms = scan_obj_symbols(runtime_objs)
+    app_syms = scan_obj_symbols(app_objs)
+
+    strong_ser_all: set[str] = set()
+    for _, t_set in rt_syms.values():
+        strong_ser_all |= t_set
+
+    strong_app_all: set[str] = set()
+    for _, t_set in app_syms.values():
+        strong_app_all |= t_set
+
+    ser_orig_names = {d.split("=", 1)[0] for d in state.get("ser_defines", []) if "=" in d}
+    app_orig_names = {d.split("=", 1)[0] for d in state.get("app_defines", []) if "=" in d}
+
+    leaked_ser = sorted(strong_ser_all & ser_orig_names)
+    leaked_app = sorted(strong_app_all & app_orig_names)
+
+    if leaked_ser or leaked_app:
+        print("[ERROR] Phat hien symbol doi ten van giu ten goc trong .obj:")
+        for sym in leaked_ser:
+            print(f"  - Service: {sym}")
+        for sym in leaked_app:
+            print(f"  - App: {sym}")
+        sys.exit(1)
+
+    print("[VERIFY] Khong co symbol doi ten bi lot ten goc.")
 
 
 def run_factory() -> None:
@@ -49,6 +82,7 @@ def run_factory() -> None:
     print("--- [FACTORY] Build 5 (Final verification) ---")
     build_project("Debug", reconfigure=True)
     extract_symbols("Debug")
+    verify_renamed_symbols("Debug")
     if STATE_PATH.is_file():
         STATE_PATH.unlink()
 
