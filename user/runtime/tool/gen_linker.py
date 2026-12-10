@@ -154,7 +154,22 @@ def format_service_block(
     return "\n".join(lines).rstrip()
 
 
-def populate_custom_ld(preset: str = "Debug") -> None:
+def set_linker_slot(content: str, slot: int) -> str:
+    if slot not in (1, 2):
+        raise ValueError(f"Slot khong hop le: {slot} (chi ho tro 1 hoac 2)")
+    target = f'REGION_ALIAS("FLASH_APP", FLASH_APP{slot});'
+    new_content, count = re.subn(
+        r'REGION_ALIAS\("FLASH_APP",\s*FLASH_APP[12]\);',
+        target,
+        content,
+        count=1,
+    )
+    if count == 0:
+        raise ValueError(f"Khong tim thay REGION_ALIAS FLASH_APP trong {TEMPLATE_LD}")
+    return new_content
+
+
+def populate_custom_ld(preset: str = "Debug", slot: int = 1) -> None:
     build_dir = get_build_dir(preset)
     map_files = list(build_dir.glob("*.map"))
     if not map_files:
@@ -167,7 +182,7 @@ def populate_custom_ld(preset: str = "Debug") -> None:
     hal_objs, has_freertos = scan_hal_and_rtos(build_dir)
     extern_syms, libgcc_members, libc_members = scan_archive_members(map_files[0])
 
-    content = TEMPLATE_LD.read_text(encoding="utf-8")
+    content = set_linker_slot(TEMPLATE_LD.read_text(encoding="utf-8"), slot)
     replacements = {
         "/* {{SERVICE_EXTERN}} */": format_extern_block(extern_syms),
         "    /* {{SERVICE_TEXT}} */": format_service_block(
@@ -188,7 +203,7 @@ def populate_custom_ld(preset: str = "Debug") -> None:
 
     OUTPUT_LD.write_text(content, encoding="utf-8")
     print(
-        f"[LINKER] Da sinh {OUTPUT_LD.name}: HAL={len(hal_objs)}, "
+        f"[LINKER] Da sinh {OUTPUT_LD.name} (FLASH_APP{slot}): HAL={len(hal_objs)}, "
         f"FreeRTOS={'yes' if has_freertos else 'no'}, "
         f"libgcc={len(libgcc_members)}, libc={len(libc_members)}, EXTERN={len(extern_syms)}"
     )
