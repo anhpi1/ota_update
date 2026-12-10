@@ -52,7 +52,9 @@ Bản Full OTA hiện tại dùng 2 cổng UART độc lập: `USART1` cho Debug
 
 ### 2.2. Generate Code & Copy thư mục `user`
 1. Nhấn **Generate Code** từ STM32CubeMX và build thử với Linker Script gốc để chắc chắn dự án nền biên dịch sạch.
-2. Copy thư mục `user` vào `<Thư mục dự án>/Core` (đường dẫn đích: `<Thư mục dự án>/Core/user`).
+2. Copy thư mục `user` tương ứng với vai trò mạch vào `<Thư mục dự án>/Core` (đích: `<Thư mục dự án>/Core/user`):
+   - `app1/Core/user` nếu dựng **Node Slave** (Slot 1 — `0x08020000`).
+   - `app2/Core/user` nếu dựng **Node Master** (Slot 2 — `0x08040000`).
 
 ---
 
