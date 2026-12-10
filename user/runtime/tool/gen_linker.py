@@ -154,22 +154,7 @@ def format_service_block(
     return "\n".join(lines).rstrip()
 
 
-def set_linker_slot(content: str, slot: int) -> str:
-    if slot not in (1, 2):
-        raise ValueError(f"Slot khong hop le: {slot} (chi ho tro 1 hoac 2)")
-    target = f'REGION_ALIAS("FLASH_APP", FLASH_APP{slot});'
-    new_content, count = re.subn(
-        r'REGION_ALIAS\("FLASH_APP",\s*FLASH_APP[12]\);',
-        target,
-        content,
-        count=1,
-    )
-    if count == 0:
-        raise ValueError(f"Khong tim thay REGION_ALIAS FLASH_APP trong {TEMPLATE_LD}")
-    return new_content
-
-
-def populate_custom_ld(preset: str = "Debug", slot: int = 1) -> None:
+def populate_custom_ld(preset: str = "Debug") -> None:
     build_dir = get_build_dir(preset)
     map_files = list(build_dir.glob("*.map"))
     if not map_files:
@@ -182,7 +167,7 @@ def populate_custom_ld(preset: str = "Debug", slot: int = 1) -> None:
     hal_objs, has_freertos = scan_hal_and_rtos(build_dir)
     extern_syms, libgcc_members, libc_members = scan_archive_members(map_files[0])
 
-    content = set_linker_slot(TEMPLATE_LD.read_text(encoding="utf-8"), slot)
+    content = TEMPLATE_LD.read_text(encoding="utf-8")
     replacements = {
         "/* {{SERVICE_EXTERN}} */": format_extern_block(extern_syms),
         "    /* {{SERVICE_TEXT}} */": format_service_block(
@@ -203,7 +188,28 @@ def populate_custom_ld(preset: str = "Debug", slot: int = 1) -> None:
 
     OUTPUT_LD.write_text(content, encoding="utf-8")
     print(
-        f"[LINKER] Da sinh {OUTPUT_LD.name} (FLASH_APP{slot}): HAL={len(hal_objs)}, "
+        f"[LINKER] Da sinh {OUTPUT_LD.name}: HAL={len(hal_objs)}, "
         f"FreeRTOS={'yes' if has_freertos else 'no'}, "
         f"libgcc={len(libgcc_members)}, libc={len(libc_members)}, EXTERN={len(extern_syms)}"
     )
+
+
+def toggle_app_slot() -> str:
+    if not OUTPUT_LD.is_file():
+        raise SystemExit(
+            f"[ERROR] Khong tim thay {OUTPUT_LD}. Hay chay 'python tool.py setup' truoc."
+        )
+
+    content = OUTPUT_LD.read_text(encoding="utf-8")
+    m = re.search(r'REGION_ALIAS\("FLASH_APP",\s*(FLASH_APP[12])\);', content)
+    if not m:
+        raise SystemExit(
+            f'[ERROR] Khong tim thay dong REGION_ALIAS("FLASH_APP", FLASH_APP1/2) trong {OUTPUT_LD}.'
+        )
+
+    old_slot = m.group(1)
+    new_slot = "FLASH_APP2" if old_slot == "FLASH_APP1" else "FLASH_APP1"
+    updated = content[: m.start(1)] + new_slot + content[m.end(1) :]
+    OUTPUT_LD.write_text(updated, encoding="utf-8")
+    print(f"[UPDATE] Da chuyen slot: {old_slot} -> {new_slot} ({OUTPUT_LD.name})")
+    return new_slot

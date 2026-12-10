@@ -4,7 +4,7 @@ from bridge_common import STATE_PATH, clean_bridge_for_factory
 from build_project import build_project
 from extract_symbols import extract_symbols
 from gen_config_guard import generate_config_guard
-from gen_linker import copy_linker_template, populate_custom_ld
+from gen_linker import copy_linker_template, populate_custom_ld, toggle_app_slot
 from phase1_weak import run_phase1_weak
 from phase2a_call import run_phase2a_call
 from phase2b_wrap import run_phase2b_wrap
@@ -12,14 +12,14 @@ from phase3_vars import run_phase3_vars
 from setup_project import setup_project
 
 
-def run_setup(slot: int = 1) -> None:
-    print(f"[MODE] setup (Cau hinh du an ban dau - FLASH_APP{slot})")
+def run_setup() -> None:
+    print("[MODE] setup (Cau hinh du an ban dau)")
     setup_project()
     clean_bridge_for_factory()
     copy_linker_template()
     print("--- [SETUP] Build quet thanh phan Service ---")
     build_project("Debug", reconfigure=True)
-    populate_custom_ld("Debug", slot=slot)
+    populate_custom_ld("Debug")
 
 
 def run_factory() -> None:
@@ -54,39 +54,23 @@ def run_factory() -> None:
 
 
 def run_update() -> None:
-    print("[MODE] update (Cap nhat)")
+    print("[MODE] update (Cap nhat App sang slot trong)")
+    toggle_app_slot()
+    print("--- [UPDATE] Bien dich ban cap nhat ---")
+    build_project("Debug", reconfigure=False)
 
 
-def parse_args() -> tuple[str, int]:
-    slot = 1
-    args = sys.argv[1:]
-    filtered: list[str] = []
-    i = 0
-    while i < len(args):
-        if args[i] == "--slot" and i + 1 < len(args):
-            try:
-                slot = int(args[i + 1])
-            except ValueError:
-                print(f"Slot khong hop le: {args[i + 1]}")
-                sys.exit(1)
-            if slot not in (1, 2):
-                print("Slot chi ho tro 1 (Slave) hoac 2 (Master).")
-                sys.exit(1)
-            i += 2
-            continue
-        filtered.append(args[i])
-        i += 1
-
-    if filtered:
-        arg = filtered[0].strip().lower()
+def select_mode() -> str:
+    if len(sys.argv) >= 2:
+        arg = sys.argv[1].strip().lower()
         if arg in ("setup", "1"):
-            return "setup", slot
+            return "setup"
         if arg in ("factory", "2"):
-            return "factory", slot
+            return "factory"
         if arg in ("update", "3"):
-            return "update", slot
-        print(f"Mode khong hop le: {filtered[0]}")
-        print("Cach dung: python tool.py [setup|factory|update] [--slot 1|2]")
+            return "update"
+        print(f"Mode khong hop le: {sys.argv[1]}")
+        print("Cach dung: python tool.py [setup|factory|update]")
         sys.exit(1)
 
     print("Chon mode:")
@@ -95,20 +79,20 @@ def parse_args() -> tuple[str, int]:
     print("  3. update  (Cap nhat)")
     choice = input("Nhap lua chon (1/2/3): ").strip().lower()
     if choice in ("1", "setup"):
-        return "setup", slot
+        return "setup"
     if choice in ("2", "factory"):
-        return "factory", slot
+        return "factory"
     if choice in ("3", "update"):
-        return "update", slot
+        return "update"
 
     print("Lua chon khong hop le.")
     sys.exit(1)
 
 
 def main() -> None:
-    mode, slot = parse_args()
+    mode = select_mode()
     if mode == "setup":
-        run_setup(slot=slot)
+        run_setup()
     elif mode == "factory":
         run_factory()
     else:
