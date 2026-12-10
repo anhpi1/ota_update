@@ -158,7 +158,11 @@ def populate_custom_ld(preset: str = "Debug") -> None:
     build_dir = get_build_dir(preset)
     map_files = list(build_dir.glob("*.map"))
     if not map_files:
-        raise FileNotFoundError(f"Khong tim thay file .map trong {build_dir}")
+        log_path = build_dir / "last_build.log"
+        raise SystemExit(
+            f"[ERROR] Khong tim thay file .map trong {build_dir}.\n"
+            f"        Hay bien dich du an thanh cong truoc hoac kiem tra loi bien dich tai: {log_path}"
+        )
 
     hal_objs, has_freertos = scan_hal_and_rtos(build_dir)
     extern_syms, libgcc_members, libc_members = scan_archive_members(map_files[0])

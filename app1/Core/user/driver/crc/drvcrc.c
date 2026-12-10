@@ -1,4 +1,5 @@
 #include "drvcrc.h"
+#include <string.h>
 
 
 static CRC_HandleTypeDef *drvcrc_crc = NULL;
