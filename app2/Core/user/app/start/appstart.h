@@ -16,7 +16,7 @@
 
 #include "stm32f4xx_hal_uart.h"
 
-
+#define APPSTART_MAX_CRC_BUFF 64 // uint32_t
 
 
 typedef enum {

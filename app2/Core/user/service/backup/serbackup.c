@@ -1,264 +1,416 @@
 #include "serbackup.h"
 
+typedef union {
+    uint32_t words[1U + SERBACKUP_MAX_DATA_WORDS + 1U];
+    uint8_t  bytes[(1U + SERBACKUP_MAX_DATA_WORDS + 1U) * 4U];
+    struct {
+        serbackup_Header header;
+        uint32_t         payload[SERBACKUP_MAX_DATA_WORDS + 1U]; /* phan tu [payload_words] la CRC */
+    } rec;
+} serbackup_Record;
 
-static uint32_t serbackup_adrr_table[SERBACKUP_MAX_INDEX_TABLE] = {0};
-static uint8_t serbackup_num_table_index = 0;
-static uint32_t serbackup_last_backup = 0;
-static osMutexId_t serbackup_Mutex = NULL;
+static serbackup_Record serbackup_cache[SERBACKUP_MAX_INDEX_TABLE];
+static uint8_t          serbackup_cache_count = 0U;
+static osMutexId_t      serbackup_Mutex = NULL;
+
+static inline uint32_t serbackup_BytesToWords(uint16_t size_bytes)
+{
+    return ((uint32_t)size_bytes + 3U) >> 2;
+}
+
+static inline uint32_t serbackup_RecordBytes(uint16_t size_bytes)
+{
+    return 4U + serbackup_BytesToWords(size_bytes) * 4U + 4U;
+}
+
+static int8_t serbackup_FindCacheIndex(uint8_t id_data)
+{
+    for (uint8_t i = 0U; i < serbackup_cache_count; i++)
+    {
+        if (serbackup_cache[i].rec.header.id_data == id_data)
+        {
+            return (int8_t)i;
+        }
+    }
+    return -1;
+}
+
+static uint8_t serbackup_IsRegionErased(uint32_t start_addr, uint32_t end_addr)
+{
+    for (uint32_t p = start_addr; p < end_addr; p += 4U)
+    {
+        if (*(const uint32_t *)p != 0xFFFFFFFFU)
+        {
+            return 0U;
+        }
+    }
+    return 1U;
+}
+
+/*
+ * Tra ve:
+ *   1  : ban ghi hop le tai rec_addr (out_rec_bytes la tong so byte ban ghi)
+ *   0  : khong phai ban ghi hop le
+ *  -1  : loi drvcrc / timeout
+ */
+static int8_t serbackup_ValidateRecordAt(uint32_t rec_addr, serbackup_Record *out_rec, uint32_t *out_rec_bytes, uint32_t timeout)
+{
+    const uint32_t sector_end = SERBACKUP_ADDR_SECTOR + SERBACKUP_SIZE_SECTOR;
+
+    if ((rec_addr & 3U) != 0U || (rec_addr + sizeof(serbackup_Header)) > sector_end)
+    {
+        return 0;
+    }
+
+    if (*(const uint8_t *)rec_addr != SERBACKUP_MAGIC_START)
+    {
+        return 0;
+    }
+
+    serbackup_Header header;
+    memcpy(&header, (const void *)rec_addr, sizeof(serbackup_Header));
+    if (header.length == 0U || header.length > SERBACKUP_MAX_DATA_LENGTH)
+    {
+        return 0;
+    }
+
+    uint32_t payload_words = serbackup_BytesToWords(header.length);
+    uint32_t rec_bytes = serbackup_RecordBytes(header.length);
+    if ((rec_addr + rec_bytes) > sector_end)
+    {
+        return 0;
+    }
+
+    serbackup_Record temp_record = {0};
+    memcpy(temp_record.bytes, (const void *)rec_addr, rec_bytes);
+
+    uint32_t crc_calc = 0U;
+    if (drvcrc_CaculateCRC(temp_record.rec.payload, payload_words, &crc_calc, timeout) != drvcrc_OK)
+    {
+        return -1;
+    }
+
+    if (crc_calc != temp_record.rec.payload[payload_words])
+    {
+        return 0;
+    }
+
+    if (out_rec != NULL)
+    {
+        memcpy(out_rec, &temp_record, sizeof(serbackup_Record));
+    }
+    if (out_rec_bytes != NULL)
+    {
+        *out_rec_bytes = rec_bytes;
+    }
+    return 1;
+}
+
+/*
+ * Yeu cau ben goi da khoa serbackup_Mutex (hoac dang trong serbackup_Init)
+ * va da goi drvflash_Unlock(SERBACKUP_NAME_SECTOR, ...).
+ */
+static serbackup_Status serbackup_CompactLocked(uint32_t timeout)
+{
+    if (drvflash_Erase(SERBACKUP_NAME_SECTOR, timeout) != drvflash_OK)
+    {
+        return serbackup_BUSY;
+    }
+
+    for (uint8_t k = 0U; k < serbackup_cache_count; k++)
+    {
+        uint32_t rec_bytes = serbackup_RecordBytes(serbackup_cache[k].rec.header.length);
+        if (drvflash_Write(SERBACKUP_NAME_SECTOR, serbackup_cache[k].bytes, rec_bytes, timeout) != drvflash_OK)
+        {
+            return serbackup_ERROR;
+        }
+    }
+
+    return serbackup_OK;
+}
 
 serbackup_Status serbackup_Init(void)
 {
     serbackup_Status status = serbackup_OK;
     if (drvflash_CheckHealth() != drvflash_OK) return serbackup_ERROR;
     if (drvcrc_CheckHealth() != drvcrc_OK) return serbackup_ERROR;
+
+    memset(serbackup_cache, 0, sizeof(serbackup_cache));
+    serbackup_cache_count = 0U;
+
     serbackup_Mutex = osMutexNew(NULL);
     if (serbackup_Mutex == NULL) return serbackup_ERROR;
 
-    //tìm bản ghi cuối cùng, thuật toán tìm kiếm nhị phân
-    
+    // Tim ban ghi cuoi cung bang tim kiem nhi phan (can bien 4-byte)
+    const uint32_t sector_end = SERBACKUP_ADDR_SECTOR + SERBACKUP_SIZE_SECTOR;
+    const uint32_t cua_so_quet = (4U + SERBACKUP_MAX_DATA_WORDS * 4U + 4U) + 8U;
+
     uint32_t addr_left = SERBACKUP_ADDR_SECTOR;
-    uint32_t addr_right = SERBACKUP_ADDR_SECTOR + SERBACKUP_SIZE_SECTOR - 1;
-    uint32_t addr = addr_left + (addr_right - addr_left) / 2;
-    uint32_t cua_so_quet = (4 + SERBACKUP_MAX_DATA_LENGTH*4 + 4) + 8 ; // đơn vị bytes
-    uint8_t is_find = 0;
-    uint8_t found_anys = 0;
+    uint32_t addr_right = sector_end;
+    uint8_t  found_anys = 0U;
+    uint32_t rec_bytes = 0U;
 
-    uint32_t temp_record[1 + SERBACKUP_MAX_DATA_LENGTH + 1];    // bộ nhớ đệm kiểm tra dữ liệu không ép 
-    serbackup_Header temp_header;                                                            // kiểu trực tiếp vì nguy cơ lệch địa chỉ 32 bit
-
-    for (uint32_t i = 0; i < SERBACKUP_MAX_STEP ; i++)
+    for (uint32_t i = 0U; i < SERBACKUP_MAX_STEP; i++)
     {
-        for(uint32_t j=0; j <= cua_so_quet; j++) // đơn vị data header + max data +crc + dự phòng
+        if ((addr_right - addr_left) <= cua_so_quet) break;
+
+        uint32_t addr = (addr_left + (addr_right - addr_left) / 2U) & ~3U;
+        uint8_t is_find = 0U;
+
+        for (uint32_t j = 0U; j <= cua_so_quet; j += 4U)
         {
-            if ((addr + j) > (SERBACKUP_ADDR_SECTOR + SERBACKUP_SIZE_SECTOR - 1)) break; // tránh đọc sang sector khác
+            uint32_t probe = addr + j;
+            if (probe >= sector_end) break;
 
-
-            if (*(uint8_t*)(addr + j) == SERBACKUP_MAGIC_START) 
+            int8_t v = serbackup_ValidateRecordAt(probe, NULL, &rec_bytes, 0U);
+            if (v < 0)
             {
-                uint32_t crc = 0;
-                memcpy(&temp_header, (void*)(addr + j), sizeof(serbackup_Header));
-                serbackup_Header *header = &temp_header;
-                if (header->length > SERBACKUP_MAX_DATA_LENGTH) continue; // Phải chặn ở đây trước!
-                
-                memcpy(temp_record, (void*)(addr + j), sizeof(serbackup_Header) + header->length*4 + 4);
-                uint32_t *payload = temp_record + 1; 
-                uint32_t *crc_ptr = temp_record + 1 + header->length; // con trỏ đến CRC trong bộ nhớ đệm   
-                
-                if(drvcrc_CaculateCRC(payload, header->length, &crc, 1000) != drvcrc_OK) 
-                {
-                    status = serbackup_BUSY;
-                    is_find = 0;
-                    goto end;
-                }
-
-                if (crc != *crc_ptr) continue;
-
-                addr_left = addr + j ;
-                addr = addr_left + (addr_right - addr_left) / 2;
-                is_find = 1;
-                found_anys = 1;
+                status = serbackup_BUSY;
+                goto search_end;
+            }
+            if (v > 0)
+            {
+                addr_left = probe;
+                is_find = 1U;
+                found_anys = 1U;
                 break;
             }
         }
 
-        if (!is_find) 
+        if (!is_find)
         {
             addr_right = addr;
-            addr = addr_left + (addr_right - addr_left) / 2;
         }
-
-        if ((addr_right - addr_left) <= cua_so_quet) break;
-        is_find = 0;
-    }
-    
-end:
-
-    if(status == serbackup_BUSY) 
-    {
-        if (drvcrc_CheckHealth() != drvcrc_OK) status = serbackup_ERROR;
     }
 
-    if(found_anys) 
+    // Quet tuyen tinh cua so cuoi [addr_left, addr_right)
     {
-        serbackup_last_backup = addr_left;
-
-        // Cập nhật con trỏ ghi flash sau bản ghi cuối cùng
-        uint16_t length_index = 0;
-        memcpy(&length_index, (const void *)(addr_left + 2), sizeof(uint16_t));; // Lấy độ dài payload từ header
-        drvflash_SetWritePtr(SERBACKUP_NAME_SECTOR, addr_left + 4 + length_index*4 + 4); 
-
-        // cập nhật bảng index với các bản ghi đã tìm thấy
-
-        uint32_t cur = SERBACKUP_ADDR_SECTOR;
-        while (cur <= serbackup_last_backup)
+        uint32_t p = addr_left;
+        while (p < addr_right)
         {
-            serbackup_Header hdr;
-            memcpy(&hdr, (const void *)cur, sizeof(serbackup_Header));
-            
-            
-            // Nếu header hỏng -> Đánh dấu lỗi và thoát ngay để xuống dưới Erase
-            if (hdr.magic != SERBACKUP_MAGIC_START || hdr.length > SERBACKUP_MAX_DATA_LENGTH)
+            int8_t v = serbackup_ValidateRecordAt(p, NULL, &rec_bytes, 0U);
+            if (v < 0)
             {
                 status = serbackup_BUSY;
                 break;
             }
-
-            // Cập nhật/ghi đè ID vào bảng
-            for (uint8_t i = 0; i < SERBACKUP_MAX_INDEX_TABLE; i++)
+            if (v > 0)
             {
-                if (serbackup_adrr_table[i] == 0)
-                {
-                    serbackup_adrr_table[i] = cur;
-                    serbackup_num_table_index++;
-                    break;
-                }
-                else if (*(uint8_t *)(serbackup_adrr_table[i] + 1) == hdr.id_data)
-                {
-                    serbackup_adrr_table[i] = cur; // Ghi đè địa chỉ mới hơn của ID này
-                    break;
-                }
+                addr_left = p;
+                found_anys = 1U;
+                p += rec_bytes;
+            }
+            else
+            {
+                p += 4U;
+            }
+        }
+    }
+
+search_end:
+    if (status == serbackup_BUSY)
+    {
+        if (drvcrc_CheckHealth() != drvcrc_OK)
+        {
+            serbackup_DeInit();
+            return serbackup_ERROR;
+        }
+    }
+
+    uint8_t  need_erase = 0U;
+    uint8_t  need_compact = 0U;
+    uint32_t next_write_ptr = SERBACKUP_ADDR_SECTOR;
+
+    if (status == serbackup_OK && found_anys)
+    {
+        uint32_t last_backup = addr_left;
+        uint32_t cur = SERBACKUP_ADDR_SECTOR;
+
+        // Nap toan bo ban ghi hop le moi nhat vao serbackup_cache
+        while (cur <= last_backup)
+        {
+            serbackup_Record temp_rec;
+            uint32_t step = 0U;
+            int8_t v = serbackup_ValidateRecordAt(cur, &temp_rec, &step, 0U);
+            if (v <= 0)
+            {
+                need_erase = 1U;
+                break;
             }
 
-            cur += 4 + hdr.length * 4 + 4; // Nhảy cóc sang bản ghi tiếp theo
-        }
-    } 
-    else status = serbackup_BUSY;  // (Không tìm thấy bản ghi nào trong cả Sector)
-        
+            int8_t idx = serbackup_FindCacheIndex(temp_rec.rec.header.id_data);
+            if (idx >= 0)
+            {
+                memcpy(&serbackup_cache[idx], &temp_rec, sizeof(serbackup_Record));
+            }
+            else if (serbackup_cache_count < SERBACKUP_MAX_INDEX_TABLE)
+            {
+                memcpy(&serbackup_cache[serbackup_cache_count], &temp_rec, sizeof(serbackup_Record));
+                serbackup_cache_count++;
+            }
 
-    // Chỉ khi không tìm thấy bản ghi nào HOẶC dữ liệu bị hỏng (status == serbackup_BUSY) mới Erase!
-    if (status == serbackup_BUSY) 
+            cur += step;
+        }
+
+        if (!need_erase)
+        {
+            next_write_ptr = cur;
+            if (!serbackup_IsRegionErased(next_write_ptr, sector_end))
+            {
+                need_compact = 1U;
+            }
+        }
+    }
+    else if (status == serbackup_OK)
     {
-        drvflash_Erase(SERBACKUP_NAME_SECTOR, 1000);
-        serbackup_last_backup = 0;
-        serbackup_num_table_index = 0;
-        status = serbackup_OK;
+        if (!serbackup_IsRegionErased(SERBACKUP_ADDR_SECTOR, sector_end))
+        {
+            need_erase = 1U;
+        }
+        next_write_ptr = SERBACKUP_ADDR_SECTOR;
+    }
+    else
+    {
+        need_erase = 1U;
     }
 
-    if(serbackup_OK != serbackup_CheckHealth()) status = serbackup_ERROR;
-    if(status != serbackup_OK) serbackup_DeInit();
+    if (drvflash_Unlock(SERBACKUP_NAME_SECTOR, 0U) != drvflash_OK)
+    {
+        status = serbackup_ERROR;
+    }
+    else
+    {
+        if (need_erase)
+        {
+            if (drvflash_Erase(SERBACKUP_NAME_SECTOR, 0U) != drvflash_OK)
+            {
+                status = serbackup_ERROR;
+            }
+            else
+            {
+                memset(serbackup_cache, 0, sizeof(serbackup_cache));
+                serbackup_cache_count = 0U;
+                status = serbackup_OK;
+            }
+        }
+        else if (need_compact)
+        {
+            status = serbackup_CompactLocked(0U);
+        }
+        else
+        {
+            if (drvflash_SetWritePtr(SERBACKUP_NAME_SECTOR, next_write_ptr) != drvflash_OK)
+            {
+                status = serbackup_ERROR;
+            }
+        }
+        drvflash_Lock(SERBACKUP_NAME_SECTOR);
+    }
 
+    if (serbackup_OK != serbackup_CheckHealth()) status = serbackup_ERROR;
+    if (status != serbackup_OK) serbackup_DeInit();
 
     return status;
-
 }
 
-
-
-serbackup_Status serbackup_SaveCheckpoint(uint8_t id_data, uint32_t *data, uint32_t length_index, uint32_t timeout)
+serbackup_Status serbackup_SaveCheckpoint(uint8_t id_data, const uint8_t *data, uint16_t size, uint32_t timeout)
 {
     serbackup_Status status = serbackup_OK;
-    if (data == NULL || length_index == 0 || length_index > SERBACKUP_MAX_DATA_LENGTH) return serbackup_ERROR;
-    if(serbackup_CheckHealth() != serbackup_OK) return serbackup_ERROR;
-    if(osMutexAcquire(serbackup_Mutex, timeout) != osOK) return serbackup_BUSY;
+    uint8_t flash_unlocked = 0U;
 
-    uint8_t is_old_id = 0;
-    uint8_t i = 0;
-    for(; i < SERBACKUP_MAX_INDEX_TABLE; i++)
-    {   
-        if (serbackup_adrr_table[i] == 0) break;
-        else if(*(uint8_t*)(serbackup_adrr_table[i] + 1) == id_data) 
-        {
-            is_old_id = 1;
-            break; // đã có bản ghi với id_data này, ghi đè lên bản ghi cũ
-        }
-    }
+    if (data == NULL || size == 0U || size > SERBACKUP_MAX_DATA_LENGTH) return serbackup_ERROR;
+    if (serbackup_CheckHealth() != serbackup_OK) return serbackup_ERROR;
+    if (osMutexAcquire(serbackup_Mutex, timeout) != osOK) return serbackup_BUSY;
 
-    if (i >= SERBACKUP_MAX_INDEX_TABLE) // nếu duyệt hết không còn slot trống để lưu trữ bản ghi mới, báo lỗi
+    int8_t idx = serbackup_FindCacheIndex(id_data);
+    if (idx < 0 && serbackup_cache_count >= SERBACKUP_MAX_INDEX_TABLE)
     {
-        status = serbackup_FULL_ID; // Không còn chỗ lưu trữ bản ghi mới
+        status = serbackup_FULL_ID;
         goto end;
     }
 
-    serbackup_Header header;
-    header.magic = SERBACKUP_MAGIC_START;
-    header.id_data = id_data;
-    header.length = length_index;
+    uint32_t payload_words = serbackup_BytesToWords(size);
+    uint32_t rec_bytes = serbackup_RecordBytes(size);
+    serbackup_Record rec_buf = {0};
 
-    uint32_t crc = 0;
-    if(drvcrc_CaculateCRC(data, length_index, &crc, timeout) != drvcrc_OK) 
+    rec_buf.rec.header.magic   = SERBACKUP_MAGIC_START;
+    rec_buf.rec.header.id_data = id_data;
+    rec_buf.rec.header.length  = size;
+    memcpy(rec_buf.rec.payload, data, size);
+
+    uint32_t crc = 0U;
+    if (drvcrc_CaculateCRC(rec_buf.rec.payload, payload_words, &crc, timeout) != drvcrc_OK)
+    {
+        status = serbackup_BUSY;
+        goto end;
+    }
+    rec_buf.rec.payload[payload_words] = crc;
+
+    if (drvflash_Unlock(SERBACKUP_NAME_SECTOR, timeout) != drvflash_OK)
+    {
+        status = serbackup_BUSY;
+        goto end;
+    }
+    flash_unlocked = 1U;
+
+    drvflash_SectorInfo info;
+    if (drvflash_GetSectorInfo(SERBACKUP_NAME_SECTOR, &info) != drvflash_OK)
+    {
+        status = serbackup_ERROR;
+        goto end;
+    }
+
+    // Neu Sector 3 day -> xoa va ghi lai toan bo cache hien co truoc khi ghi ban moi
+    if ((info.write_ptr - info.address + rec_bytes) > info.size)
+    {
+        status = serbackup_CompactLocked(timeout);
+        if (status != serbackup_OK) goto end;
+    }
+
+    if (drvflash_Write(SERBACKUP_NAME_SECTOR, rec_buf.bytes, rec_bytes, timeout) != drvflash_OK)
     {
         status = serbackup_BUSY;
         goto end;
     }
 
-    uint8_t bufff[4+ SERBACKUP_MAX_DATA_LENGTH*4 + 4] = {0};
-    memcpy(bufff, &header, 4);
-    memcpy(bufff + 4 , data, length_index*4);
-    memcpy(bufff + 4 + length_index*4, &crc, 4);
-
-    if(drvflash_Write(SERBACKUP_NAME_SECTOR, bufff, 4 + length_index*4 + 4, timeout) != drvflash_OK)
+    // Cap nhat cache tren RAM sau khi ghi Flash thanh cong
+    if (idx >= 0)
     {
-        status = serbackup_BUSY;
-        goto end;
+        memcpy(&serbackup_cache[idx], &rec_buf, sizeof(serbackup_Record));
     }
-    
+    else
+    {
+        memcpy(&serbackup_cache[serbackup_cache_count], &rec_buf, sizeof(serbackup_Record));
+        serbackup_cache_count++;
+    }
+
 end:
-
-    if (status == serbackup_OK)
+    if (flash_unlocked)
     {
-        drvflash_SectorInfo info;
-        drvflash_GetSectorInfo(SERBACKUP_NAME_SECTOR, &info);
-        serbackup_adrr_table[i] = info.write_ptr - (4 + length_index * 4 + 4);
-        serbackup_last_backup = serbackup_adrr_table[i];
-        if (is_old_id == 0) serbackup_num_table_index++;
+        drvflash_Lock(SERBACKUP_NAME_SECTOR);
     }
 
     osMutexRelease(serbackup_Mutex);
     return status;
 }
 
-
-serbackup_Status serbackup_LoadCheckpoint(uint8_t id_data, uint32_t *data, uint32_t length_sindex, uint32_t timeout)
+serbackup_Status serbackup_LoadCheckpoint(uint8_t id_data, uint8_t *data, uint16_t size, uint32_t timeout)
 {
     serbackup_Status status = serbackup_OK;
-    if (data == NULL || length_sindex == 0 || length_sindex > SERBACKUP_MAX_DATA_LENGTH) return serbackup_ERROR;
+    if (data == NULL || size == 0U || size > SERBACKUP_MAX_DATA_LENGTH) return serbackup_ERROR;
     if (serbackup_CheckHealth() != serbackup_OK) return serbackup_ERROR;
     if (osMutexAcquire(serbackup_Mutex, timeout) != osOK) return serbackup_BUSY;
 
-    uint32_t addr = 0;
-
-    // tìm địa chỉ id trong bảng chỉ mục
-    for (uint8_t i = 0; i < SERBACKUP_MAX_INDEX_TABLE; i++)
-    {
-        if (serbackup_adrr_table[i] == 0) break;
-        if (*(uint8_t *)(serbackup_adrr_table[i] + 1) == id_data)
-        {
-            addr = serbackup_adrr_table[i];
-            break;
-        }
-
-    }
-
-    if (addr == 0)
-    {
-        status = serbackup_ERROR; // Không tìm thấy ID này trong backup
-        goto end;
-    }
-
-
-    serbackup_Header header;
-    memcpy(&header, (const void *)addr, sizeof(serbackup_Header));
-    if (header.magic != SERBACKUP_MAGIC_START || header.length != length_sindex)
+    int8_t idx = serbackup_FindCacheIndex(id_data);
+    if (idx < 0 || serbackup_cache[idx].rec.header.length != size)
     {
         status = serbackup_ERROR;
-        goto end;
     }
-    uint32_t *payload = (uint32_t *)(addr + 4);
-    memcpy(data, payload, length_sindex * 4);
-
-    uint32_t crc_calc = 0;
-    uint32_t flash_crc = 0;
-    memcpy(&flash_crc, (const void *)(addr + 4 + length_sindex * 4), sizeof(uint32_t));
-
-
-    // Kiểm tra CRC để đảm bảo dữ liệu không bị hỏng
-    if (drvcrc_CaculateCRC(data, length_sindex, &crc_calc, timeout) != drvcrc_OK || crc_calc != flash_crc)
+    else
     {
-        status = serbackup_ERROR; // CRC không khớp hoặc lỗi driver ngoại vi
-        goto end;
+        memcpy(data, serbackup_cache[idx].rec.payload, size);
     }
 
-end:
     osMutexRelease(serbackup_Mutex);
     return status;
 }
@@ -271,9 +423,8 @@ serbackup_Status serbackup_DeInit(void)
         if (osMutexDelete(serbackup_Mutex) != osOK) status = serbackup_ERROR;
         serbackup_Mutex = NULL;
     }
-    memset(serbackup_adrr_table, 0, sizeof(serbackup_adrr_table));
-    serbackup_num_table_index = 0;
-    serbackup_last_backup = 0;
+    memset(serbackup_cache, 0, sizeof(serbackup_cache));
+    serbackup_cache_count = 0U;
 
     return status;
 }

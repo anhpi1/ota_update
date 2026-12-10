@@ -1,122 +1,105 @@
-# Hướng Dẫn Cấu Hình Kiến Trúc & Vận Hành OTA (STM32F411)
+# Hướng Dẫn Cấu Hình & Vận Hành OTA Dual-Slot (STM32F411)
+
+Tài liệu này hướng dẫn cấu hình đầy đủ để triển khai bản **Full OTA qua UART** với kiến trúc Dual-Slot (`app1` tại Slot 1 `0x08020000` làm Slave, `app2` tại Slot 2 `0x08040000` làm Master) và thư viện tĩnh đóng băng `Service` (Sector 7 `0x08060000`).
 
 ---
 
-## 1. Tổng Quan & Cách Sử Dụng `app1` và `app2`
-
-Hệ thống hoạt động theo mô hình Dual-Slot nạp sẵn trên 2 vi điều khiển (hoặc 2 phân vùng):
-
-| Thuộc tính | `app1` (Slave / Node Nhận) | `app2` (Master / Node Mồi - Seed Node) |
-| :--- | :--- | :--- |
-| **Phân vùng Flash thực thi** | **Slot 1 (Sector 5 - `0x08020000`)** | **Slot 2 (Sector 6 - `0x08040000`)** |
-| **Cấu hình `custom.ld`** | `REGION_ALIAS("FLASH_APP", FLASH_APP1);` | `REGION_ALIAS("FLASH_APP", FLASH_APP2);` |
-| **Ưu tiên Boot (`bootloader.c`)** | Ưu tiên Slot 1 khi trạng thái `STATE_STABLE` | Ưu tiên Slot 2 khi trạng thái `STATE_STABLE` |
-| **Vai trò vận hành** | Nhận bản cập nhật qua UART2 và nạp vào Flash | Chủ động đọc firmware từ Slot 2 và phát OTA sang Slave |
-| **Tập lệnh CLI (UART1)** | Lệnh cơ bản (log, test, flash info...) | Bổ sung thêm lệnh **`ota_start`** |
-
-### Cách chạy thực nghiệm cập nhật OTA giữa 2 mạch:
-1. **Đấu nối phần cứng:**
-   - **Cổng giao tiếp OTA (UART2):** Nối chéo chân giữa 2 board STM32:
-     - `USART2_TX (PA2 - Board 2)` ↔ `USART2_RX (PA3 - Board 1)`
-     - `USART2_RX (PA3 - Board 2)` ↔ `USART2_TX (PA2 - Board 1)`
-     - Nối chung đường `GND`.
-   - **Cổng Debug / CLI (UART1):** Nối `PA9 (TX)` và `PA10 (RX)` của từng board lên module USB-to-UART máy tính để xem log.
-2. **Quy trình kích hoạt:**
-   - Mở Serial Terminal ở tốc độ `115200 bps` trên cổng UART1 của **Board 2 (`app2`)**.
-   - Gõ lệnh:
-     ```bash
-     ota_start
-     ```
-   - Quá trình Stop-and-Wait sẽ tự động thực hiện: Unlock & Erase Sector 5 trên Board 1 → Truyền từng khối data 128B → Kiểm tra mã băm SHA-256 → Gửi lệnh Reboot Board 1 sang firmware mới.
-
----
-
-## 2. Lưu Ý Quan Trọng Khi Cấu Hình CubeMX
+## Phần 1: Cấu Hình STM32CubeMX Cơ Bản (Bắt Buộc Để OTA Chạy)
 
 > [!WARNING]
-> **Tuyệt đối KHÔNG bật `#define USER_VECT_TAB_ADDRESS`** trong mã nguồn vì hàm SystemInit sẽ ghi đè thanh ghi VTOR về mặc định của Flash, làm mất định tuyến bảng ngắt của hệ thống.
+> **Tuyệt đối KHÔNG bật `#define USER_VECT_TAB_ADDRESS`** trong mã nguồn, vì `SystemInit()` sẽ ghi đè thanh ghi `SCB->VTOR` về địa chỉ mặc định của Flash và làm hỏng định tuyến bảng ngắt của Bootloader.
 
-- **Tab "Code Generator":** Bật tùy chọn `Generate peripheral initialization as a pair of '.c/.h' files per peripheral`.
-- **Tab "Project":** Bật tùy chọn `Do not generate the main()` (vì hàm `main` được quản lý tại `<Thư mục project>/Core/user/app/start/appstart.c`).
-- CubeMX không đóng vai trò sinh mã luồng FreeRTOS (không tạo task trên giao diện đồ họa).
-
----
-
-## 3. Các Bước Cấu Hình STM32CubeMX
-
-### 3.1. Pinout & Configuration
+### 1.1. Pinout & Configuration
 - **System Core:**
   - **RCC** > Mode > HSE: `Crystal/Ceramic Resonator`
   - **SYS** > Mode > Debug: `Serial Wire`
-  - **SYS** > Timebase Source: `TIM1`
-- **Connectivity:**
-  - **USART1** > Mode: `Asynchronous`
-    - DMA Settings > DMA Request: thêm `USART1_RX` và `USART1_TX`
-  - **USART2** > Mode: `Asynchronous`
-    - DMA Settings > DMA Request: thêm `USART2_RX` và `USART2_TX`
+  - **SYS** > Timebase Source: `TIM1` (tách riêng khỏi `SysTick` dùng cho FreeRTOS)
 - **Computing:**
-  - **CRC** > `Activate`
+  - **CRC** > `Activate` (bắt buộc cho kiểm tra CRC-32 phần cứng của `serota` và `serbackup`)
 - **Middleware and Software Packs:**
   - **FREERTOS** > Mode > Interface: `CMSIS_V2`
+  - Không tạo task trên giao diện CubeMX (các luồng hệ thống được khởi tạo tập trung trong `Core/user/app/start/appstart.c`).
 
-### 3.2. Clock Configuration
+### 1.2. Clock Configuration
 - **PLL Source Mux:** `HSE`
 - **HCLK:** `100 MHz`
 
-### 3.3. Project Manager
+### 1.3. Project Manager
 - **Toolchain / IDE:** `CMake`
 - **Code Generator:**
-  - Chọn: `Generate peripheral initialization as a pair of '.c/.h' files per peripheral`
-- **Advanced Settings:**
-  - **Register CallBack** > UART: `ENABLE`
+  - Bật `Generate peripheral initialization as a pair of '.c/.h' files per peripheral`
+- **Project:**
+  - Bật `Do not generate the main()` (nếu muốn giữ `main()` quản lý riêng trong `appstart.c`), hoặc giữ `main.c` mặc định để `tool.py setup` tự chèn lời gọi `appstart_Init(...)`.
 
 ---
 
-## 4. Tích Hợp Thư Mục Mã Nguồn & Cấu Hình Build
+## Phần 2: Cấu Hình UART (Kênh Cập Nhật OTA & Debug CLI)
 
-### 4.1. Sắp xếp thư mục
-- Tạo code từ CubeMX.
-- Copy thư mục `user` vào `<tên dự án>/Core` (đường dẫn đích sẽ là `<Thư mục dự án>/Core/user`).
+Bản Full OTA hiện tại dùng 2 cổng UART độc lập: `USART1` cho Debug/CLI và `USART2` cho kênh truyền dữ liệu OTA.
 
-### 4.2. Cấu hình `CMakeLists.txt`
-1. Thêm cờ tối ưu hóa sau dòng `enable_language(C ASM)`:
-```cmake
-set(CMAKE_C_FLAGS_DEBUG "-Os -g3" CACHE STRING "" FORCE)
-add_compile_options(-Os)
-```
+### 2.1. Cấu hình trong STM32CubeMX
+- **Connectivity:**
+  - **USART1 (Debug / CLI):**
+    - Mode: `Asynchronous` (115200 bps, 8N1)
+    - DMA Settings > thêm `USART1_RX` và `USART1_TX`
+  - **USART2 (Kênh truyền OTA):**
+    - Mode: `Asynchronous` (115200 bps, 8N1)
+    - DMA Settings > thêm `USART2_RX` và `USART2_TX`
+- **Project Manager > Advanced Settings:**
+  - **Register CallBack** > UART: `ENABLE` (bắt buộc để `drvuart` đăng ký callback DMA không xung đột HAL).
 
-2. Thêm thư mục `Core/user` và liên kết thư viện vào cuối file:
-```cmake
-# Add custom User
-add_subdirectory(Core/user)
-target_link_libraries(${CMAKE_PROJECT_NAME}
-    service_lib
-    app_lib
-)
-```
+### 2.2. Đấu nối phần cứng giữa 2 board (`app1` & `app2`)
 
-### 4.3. Cấu hình Linker Script
-Tìm đến dòng sau trong file `<Thư mục dự án>/cmake/gcc-arm-none-eabi.cmake`:
-```cmake
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -T \"${CMAKE_SOURCE_DIR}/STM32F411xx_FLASH.ld\"")
-```
-Sửa thành:
-```cmake
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -T \"${CMAKE_SOURCE_DIR}/Core/user/custom.ld\"")
-```
+| Thuộc tính | `app1` (Slave / Node Nhận) | `app2` (Master / Node Mồi) |
+| :--- | :--- | :--- |
+| **Phân vùng Flash** | Slot 1 — Sector 5 (`0x08020000`) | Slot 2 — Sector 6 (`0x08040000`) |
+| **Cấu hình `custom.ld`** | `REGION_ALIAS("FLASH_APP", FLASH_APP1);` | `REGION_ALIAS("FLASH_APP", FLASH_APP2);` |
+| **Vai trò** | Nhận khung `serota` qua `USART2`, ghi Flash, hỗ trợ `Resume` & `ABORT` | Phát firmware từ Flash sang Slave qua `USART2` |
 
-### 4.4. Khởi tạo Ứng dụng trong `main.c`
-1. Thêm các thư viện ở đầu file `main.c`:
-```c
-#include "app/start/appstart.h"
-#include "app/start/command.h"
-```
+- **Kênh OTA (`USART2`):** Nối chéo 2 board:
+  - `PA2 (USART2_TX - Board 2)` ↔ `PA3 (USART2_RX - Board 1)`
+  - `PA3 (USART2_RX - Board 2)` ↔ `PA2 (USART2_TX - Board 1)`
+  - Nối chung `GND`.
+- **Kênh Debug / CLI (`USART1`):** Nối `PA9 (TX)`, `PA10 (RX)`, `GND` của từng board tới USB-to-UART trên PC (`115200 bps`).
 
-2. Ngay sau dòng `osKernelInitialize();`, thêm mã khởi tạo:
-```c
-if (appstart_Init(&huart1, &huart2, &hcrc, command_list) != appstart_OK) {
-    // Nếu khởi tạo thất bại, dừng chương trình để bảo vệ hệ thống
-    while (1);
-}
-```
+### 2.3. Vận hành cập nhật OTA
+- Mở Serial Terminal trên cổng `USART1` của **Board 2 (`app2`)** (có thể dùng [serial_server.py](serial_server.py) hoặc terminal bất kỳ ở `115200 bps`).
+- Gõ lệnh kích hoạt cập nhật:
+  ```text
+  ota_start
+  ```
+- Luồng giao thức `serota` (Stop-and-Wait, CRC-32, SHA-256, `Resume` khi mất điện qua Sector 3) sẽ tự động xóa/kiểm tra Slot đích trên Board 1, truyền gói dữ liệu, xác thực SHA-256, ghi `BootMetaTable` Ping-Pong và gửi lệnh `REBOOT`.
 
+---
+
+## Phần 3: Hướng Dẫn Sử Dụng `tool.py`
+
+Bộ script tự động hóa nằm tại `Core/user/runtime/tool/tool.py`, giúp cấu hình CMake/Linker Script và tự động sinh bảng cầu nối ABI 2 chiều (`Service <-> App`) gồm 5 tệp trong `Core/user/runtime/bridge/` (`bridge_ser.s`, `bridge_app.s`, `bridge_ser.h`, `bridge_app.h`, `bridge_flags.cmake`).
+
+### 3.1. Chuẩn bị thư mục
+1. Tạo dự án từ STM32CubeMX theo Phần 1 và Phần 2, build thử chạy ổn định với Linker Script gốc của CubeMX.
+2. Copy thư mục `user` vào `<Thư mục dự án>/Core` (đích: `<Thư mục dự án>/Core/user`).
+
+### 3.2. Chạy `tool.py` theo 2 chế độ
+Mở terminal tại thư mục gốc dự án (`app1` hoặc `app2`):
+
+1. **Chế độ `setup` — Cấu hình dự án ban đầu (chạy 1 lần hoặc sau khi Generate Code lại từ CubeMX):**
+   ```bash
+   python Core/user/runtime/tool/tool.py setup
+   ```
+   Tự động thực hiện:
+   - Chèn cờ `-Os` (`-Os -g3` cho Debug) và `add_subdirectory(Core/user)` kèm liên kết `service_lib`, `app_lib` vào `CMakeLists.txt`.
+   - Đổi Linker Script trong `cmake/gcc-arm-none-eabi.cmake` sang `${CMAKE_SOURCE_DIR}/Core/user/custom.ld`.
+   - Chèn `#include "app/start/appstart.h"`, `#include "app/start/command.h"` và lời gọi `appstart_Init(&huart1, &huart2, &hcrc, command_list)` vào `Core/Src/main.c`.
+   - Quét thành phần `Service` và sinh cấu trúc `Core/user/custom.ld`.
+
+2. **Chế độ `factory` — Đóng băng ABI & sinh cầu nối xuất xưởng:**
+   ```bash
+   python Core/user/runtime/tool/tool.py factory
+   ```
+   Tự động chạy chuỗi build phân tích symbol qua 4 pha (`Phase 1 Weak` -> `Phase 2A Call` -> `Phase 2B Wrap/Builtin` -> `Phase 3 Global Vars`), sinh đầy đủ `bridge_abi.json` và 5 tệp cầu nối trong `Core/user/runtime/bridge/`, sau đó build kiểm chứng lần cuối.
+
+3. **Build thường ngày sau khi đã chạy `factory`:**
+   ```bash
+   cmake --build build/Debug
+   ```

@@ -24,11 +24,11 @@ static appstart_Status appstart_StartTasks(void)
 {
     appstart_Status status = appstart_OK;
     // Task OTA đã được khởi tạo trong appstart_Init
-    // if (appstart_OtaTaskHandle == NULL)
-    // {
-    //     appstart_OtaTaskHandle = osThreadNew(appstart_OtaLoop, NULL, &appstart_OtaTask_attributes);
-    //     if (appstart_OtaTaskHandle == NULL) status = appstart_ERROR;
-    // }
+    if (appstart_OtaTaskHandle == NULL)
+    {
+        appstart_OtaTaskHandle = osThreadNew(appstart_OtaLoop, NULL, &appstart_OtaTask_attributes);
+        if (appstart_OtaTaskHandle == NULL) status = appstart_ERROR;
+    }
 
     return status;
 }
@@ -36,40 +36,34 @@ static appstart_Status appstart_StartTasks(void)
 static void appstart_OtaLoop(void *argument)
 {
     (void)argument;
-    uint32_t rx_buffer[sizeof(serota_Packet) / 4];
-    uint16_t rx_length = 0;
-    serota_Packet feedback;
 
     for (;;)
     {
-        /* Lắng nghe gói tin OTA 144 bytes qua UART2 DMA nội bộ */
-        rx_length = 0;
-        drvuart_Status stat = drvuart_Receive(&uartHandleOTA, (uint8_t *)rx_buffer, &rx_length, osWaitForever);
-
-        if (stat == drvuart_OK && rx_length == sizeof(serota_Packet))
-        {
-            memset(&feedback, 0, sizeof(feedback));
-            const serota_Packet *pkt = (const serota_Packet *)rx_buffer;
-
-            /* Xử lý gói tin và tạo gói tin phản hồi (ACK / NACK) */
-            (void)serota_ProcessPacket(pkt, &feedback, 5000);
-
-            /* Nếu không phải Silent Drop (CRC lỗi) thì gửi phản hồi cho Master */
-            if (feedback.header.type == serota_MSG_ACK || feedback.header.type == serota_MSG_NACK)
-            {
-                drvuart_Transmit(&uartHandleOTA, (const uint8_t *)&feedback, sizeof(serota_Packet), 1000);
-            }
-        }
-        else
-        {
-            osDelay(10);
-        }
+        (void)serota_ProcessingMsg(15000U);
     }
+}
+
+static serota_Status appstart_OtaWrite(const uint8_t *data, uint16_t length, uint32_t timeout)
+{
+    if (drvuart_Transmit(&uartHandleOTA, data, length, timeout) != drvuart_OK) {
+        return serota_ERROR;
+    }
+    return serota_OK;
+}
+
+static serota_Status appstart_OtaRead(uint8_t *data, uint16_t *length, uint32_t timeout)
+{
+    if (drvuart_Receive(&uartHandleOTA, data, length, timeout) != drvuart_OK) {
+        return serota_ERROR;
+    }
+    return serota_OK;
 }
 //////////////////////////////////////////////////////////////////
 // khởi tạo dịch vụ
 //////////////////////////////////////////////////////////////////
 
+
+static uint32_t buff_crc[APPSTART_MAX_CRC_BUFF] = {0};
 
 
 appstart_Status appstart_Init(UART_HandleTypeDef *huart1, UART_HandleTypeDef *huart2, CRC_HandleTypeDef *hcrc, sercli_CommandStruct *cmd_list)
@@ -78,13 +72,14 @@ appstart_Status appstart_Init(UART_HandleTypeDef *huart1, UART_HandleTypeDef *hu
     if (drvuart_Init(&uartHandleDebug, huart1) != drvuart_OK) status = appstart_ERROR;
     if (drvuart_Init(&uartHandleOTA, huart2) != drvuart_OK) status = appstart_ERROR;
     if (drvflash_Init() != drvflash_OK) status = appstart_ERROR;
-    if (drvcrc_Init(hcrc) != drvcrc_OK) status = appstart_ERROR;
+    if (drvcrc_Init(hcrc,buff_crc,APPSTART_MAX_CRC_BUFF) != drvcrc_OK) status = appstart_ERROR;
     if (serlog_Init(&uartHandleDebug) != serlog_OK) status = appstart_ERROR;
     if (sercli_Init(&uartHandleDebug, cmd_list) != sercli_OK) status = appstart_ERROR;
     if (serbackup_Init() != serbackup_OK) status = appstart_ERROR;
+    if (serota_Init(appstart_OtaWrite, appstart_OtaRead) != serota_OK) status = appstart_ERROR;
 
-    /* Khởi động luôn Task lắng nghe OTA trên UART2 */
-    appstart_StartTasks();
+    /* APP2 mặc định chạy vai trò Master — không bật Task lắng nghe Slave để tránh tranh RX Mutex với ota_send */
+    // appstart_StartTasks();
     
     if (status != appstart_OK && appstart_CheckHealth() != appstart_OK) {
         appstart_DeInit(); // Clean up if initialization failed
@@ -95,6 +90,7 @@ appstart_Status appstart_Init(UART_HandleTypeDef *huart1, UART_HandleTypeDef *hu
 appstart_Status appstart_DeInit(void){
     // không tắt dịch vụ log và cli để còn xem lỗi
     appstart_Status status = appstart_OK;
+    if (serota_DeInit() != serota_OK) status = appstart_ERROR;
     if (serbackup_DeInit() != serbackup_OK) status = appstart_ERROR;
     // if (sercli_DeInit() != sercli_OK) status = appstart_ERROR;
     // if (serlog_DeInit() != serlog_OK) status = appstart_ERROR; 
@@ -112,6 +108,7 @@ appstart_Status appstart_CheckHealth(void){
     if (serlog_CheckHealth() != serlog_OK) return appstart_ERROR;
     if (sercli_CheckHealth() != sercli_OK) return appstart_ERROR;
     if (serbackup_CheckHealth() != serbackup_OK) return appstart_ERROR;
+    if (serota_CheckHealth() != serota_OK) return appstart_ERROR;
     return appstart_OK;
 }
 

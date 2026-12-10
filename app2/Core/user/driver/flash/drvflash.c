@@ -1,54 +1,137 @@
 #include "driver/flash/drvflash.h"
+#include "bootloader/bootloader.h"
 
+extern uint32_t _boot_start;
+extern uint32_t _boot_size;
+extern uint32_t _meta_slot1_size;
+extern uint32_t _meta_slot2_size;
+extern uint32_t _checkpoint_start;
+extern uint32_t _checkpoint_size;
+extern uint32_t _diff_pack_start;
+extern uint32_t _diff_pack_size;
+extern uint32_t _slot1_start;
+extern uint32_t _slot1_size;
+extern uint32_t _slot2_start;
+extern uint32_t _slot2_size;
+extern uint32_t _slot3_start;
+extern uint32_t _slot3_size;
+extern const uintptr_t *const g_serTablePtr;
+extern const uintptr_t *const g_appTablePtr;
 
 static osMutexId_t drvflash_mutex_lock_task = NULL;
-    
-static uint8_t drvflash_flag_critical_sector[DRVFLASH_MAX_SECTORS]={
-    1,  // Sector 0: 16 KB (Bootloader - Bất khả xâm phạm)
-    0,  // Sector 1: 16 KB (Metadata Slot 1)
-    0,  // Sector 2: 16 KB (Metadata Slot 2)
-    0,  // Sector 3: 16 KB (Checkpoint)
-    0,  // Sector 4: 64 KB
-    0,  // Sector 5: 128 KB
-    0,  // Sector 6: 128 KB
-    0   // Sector 7: 128 KB
+
+static uint8_t drvflash_flag_critical_sector[DRVFLASH_MAX_SECTORS] = {
+    1,  // Sector 0: Bootloader (luon khoa cung)
+    0,  // Sector 1: Metadata Slot 1
+    0,  // Sector 2: Metadata Slot 2
+    0,  // Sector 3: Checkpoint
+    0,  // Sector 4: Diff Pack
+    0,  // Sector 5: Slot 1
+    0,  // Sector 6: Slot 2
+    0   // Sector 7: Slot 3
 };
 
 static osSemaphoreId_t drvflash_Sema[DRVFLASH_MAX_SECTORS] = {NULL};
 
-static drvflash_SectorInfo drvflash_sector_info[DRVFLASH_MAX_SECTORS] = {
-    {0x08000000, 16*1024, 0x08000000},
-    {0x08004000, 16*1024, 0x08004000},
-    {0x08008000, 16*1024, 0x08008000},
-    {0x0800C000, 16*1024, 0x0800C000},
-    {0x08010000, 64*1024, 0x08010000},
-    {0x08020000, 128*1024, 0x08020000},
-    {0x08040000, 128*1024, 0x08040000},
-    {0x08060000, 128*1024, 0x08060000}
-}; //đơn vị là bytes
+static drvflash_SectorInfo drvflash_sector_info[DRVFLASH_MAX_SECTORS];
+
+static int drvflash_IsMetaValid(const BootMetaBuffer *buf)
+{
+    return (buf->meta.magic == BOOT_META_MAGIC) &&
+           (buf->meta.seq_num != 0U) &&
+           (buf->meta.seq_num != 0xFFFFFFFFU);
+}
+
+static void drvflash_LockSlotByAddr(uint32_t addr)
+{
+    for (uint8_t s = 5U; s < DRVFLASH_MAX_SECTORS; s++) {
+        uint32_t base = drvflash_sector_info[s].address;
+        uint32_t size = drvflash_sector_info[s].size;
+        if (addr >= base && addr < (base + size)) {
+            drvflash_flag_critical_sector[s] = 1U;
+            break;
+        }
+    }
+}
 
 drvflash_Status drvflash_Init(void)
 {
     drvflash_Status status = drvflash_OK;
+
+    const uint32_t sector_addrs[DRVFLASH_MAX_SECTORS] = {
+        (uint32_t)&_boot_start,
+        (uint32_t)&_meta_slot1_start,
+        (uint32_t)&_meta_slot2_start,
+        (uint32_t)&_checkpoint_start,
+        (uint32_t)&_diff_pack_start,
+        (uint32_t)&_slot1_start,
+        (uint32_t)&_slot2_start,
+        (uint32_t)&_slot3_start
+    };
+    const uint32_t sector_sizes[DRVFLASH_MAX_SECTORS] = {
+        (uint32_t)&_boot_size,
+        (uint32_t)&_meta_slot1_size,
+        (uint32_t)&_meta_slot2_size,
+        (uint32_t)&_checkpoint_size,
+        (uint32_t)&_diff_pack_size,
+        (uint32_t)&_slot1_size,
+        (uint32_t)&_slot2_size,
+        (uint32_t)&_slot3_size
+    };
+
     drvflash_mutex_lock_task = osMutexNew(NULL);
-    for(uint8_t i = 0; i < DRVFLASH_MAX_SECTORS; i++) {
-        drvflash_Sema[i] = osSemaphoreNew(1, 1, NULL); // Lock all sectors by default
+    for (uint8_t i = 0; i < DRVFLASH_MAX_SECTORS; i++) {
+        drvflash_sector_info[i].address   = sector_addrs[i];
+        drvflash_sector_info[i].size      = sector_sizes[i];
+        drvflash_sector_info[i].write_ptr = sector_addrs[i];
+        drvflash_flag_critical_sector[i]  = (i == 0U) ? 1U : 0U;
+        drvflash_Sema[i] = osSemaphoreNew(1, 1, NULL);
     }
 
-    /* Kiểm tra VTOR / Reset Handler để xác định Slot đang chạy và khóa cặp phân vùng Active */
-    uint32_t vtor = SCB->VTOR;
-    uint32_t reset_handler = (vtor >= 0x20000000 && vtor < 0x20020000) ? 
-                             *(volatile uint32_t *)(vtor + 4) : vtor;
+    /* Doc BootMetaTable dang active de khoa Sector Metadata active va cac Slot STABLE/TESTING */
+    const BootMetaBuffer *m1 = (const BootMetaBuffer *)&_meta_slot1_start;
+    const BootMetaBuffer *m2 = (const BootMetaBuffer *)&_meta_slot2_start;
+    int v1 = drvflash_IsMetaValid(m1);
+    int v2 = drvflash_IsMetaValid(m2);
+    const BootMetaBuffer *active_meta = NULL;
+    uint8_t active_meta_sector = 0U;
 
-    if (reset_handler >= 0x08020000 && reset_handler < 0x08040000) {
-        /* Đang chạy Slot 1 -> Khóa cứng Sector 5 (App 1) và Sector 1 (Meta Slot 1) */
-        drvflash_flag_critical_sector[5] = 1;
-        drvflash_flag_critical_sector[1] = 1;
-    } else if (reset_handler >= 0x08040000 && reset_handler < 0x08060000) {
-        /* Đang chạy Slot 2 -> Khóa cứng Sector 6 (App 2) và Sector 2 (Meta Slot 2) */
-        drvflash_flag_critical_sector[6] = 1;
-        drvflash_flag_critical_sector[2] = 1;
+    if (v1 && v2) {
+        if (m2->meta.seq_num > m1->meta.seq_num) {
+            active_meta = m2;
+            active_meta_sector = 2U;
+        } else {
+            active_meta = m1;
+            active_meta_sector = 1U;
+        }
+    } else if (v1) {
+        active_meta = m1;
+        active_meta_sector = 1U;
+    } else if (v2) {
+        active_meta = m2;
+        active_meta_sector = 2U;
     }
+
+    if (active_meta != NULL) {
+        drvflash_flag_critical_sector[active_meta_sector] = 1U;
+        for (uint8_t i = 0U; i < BOOT_SLOT_COUNT; i++) {
+            uint8_t st = active_meta->meta.slots[i].state;
+            if (st == STATE_STABLE || st == STATE_TESTING) {
+                drvflash_flag_critical_sector[5U + i] = 1U;
+            }
+        }
+    } else {
+        /* Metadata khong hop le -> khoa an toan ca 2 Meta va 3 Slot */
+        drvflash_flag_critical_sector[1] = 1U;
+        drvflash_flag_critical_sector[2] = 1U;
+        drvflash_flag_critical_sector[5] = 1U;
+        drvflash_flag_critical_sector[6] = 1U;
+        drvflash_flag_critical_sector[7] = 1U;
+    }
+
+    /* Lop bao hiem: luon khoa Slot chua Service va App dang thuc thi thuc te */
+    drvflash_LockSlotByAddr((uint32_t)(uintptr_t)g_serTablePtr);
+    drvflash_LockSlotByAddr((uint32_t)(uintptr_t)g_appTablePtr);
 
     status = drvflash_CheckHealth();
     if (status != drvflash_OK) drvflash_DeInit(); // Clean up if initialization failed
@@ -148,7 +231,7 @@ drvflash_Status drvflash_Erase(uint8_t sector,uint32_t timeout)
     return status;
 }
 
-drvflash_Status drvflash_Write(uint8_t sector, uint8_t *data, uint32_t size,uint32_t timeout)
+drvflash_Status drvflash_Write(uint8_t sector, const uint8_t *data, uint32_t size,uint32_t timeout)
 {
     drvflash_Status status = drvflash_OK;
 

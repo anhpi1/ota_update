@@ -10,28 +10,24 @@ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -T \"${CMAKE_SOURCE_DIR}/C
 /* Entry Point */
 ENTRY(Boot_Reset_Handler)
 
-/* Ép Linker LUÔN trích xuất (từ libg_nano.a / libgcc.a) mọi module .o mà Service đang ghim ở Sector 7,
- * bất kể code App có gọi hay không. KEEP() chỉ giữ section của file ĐÃ được trích xuất,
- * không tự rút file .o ra khỏi thư viện .a -> cần EXTERN() để tránh co/giãn .service_text khi đổi App.
- * (Mỗi symbol dưới đây đại diện cho 1 module .o, thứ tự theo bảng "Archive member included" trong .map) */
 EXTERN(
-    __aeabi_uldivmod __udivmoddi4 __aeabi_ldiv0
-    atoi _strtol_r _ctype_ strlen strcmp strtok __strtok_r
-    memcpy memset memcmp memmove memchr
-    printf puts fiprintf _vfprintf_r _printf_i __sfvwrite_r
-    __swbuf_r __swsetup_r _fflush_r __stdio_exit_handler _fwalk_sglue __sread __smakebuf_r
-    malloc _malloc_r _free_r _realloc_r _malloc_usable_size_r __malloc_lock
-    __retarget_lock_init_recursive
-    _sbrk_r _read_r _write_r _close_r _lseek_r _fstat_r _isatty_r
-    errno _impure_ptr __errno abort __assert_func raise _kill_r exit
+    __aeabi_uldivmod __udivmoddi4 __aeabi_ldiv0 atoi exit _strtol_r
+    _ctype_ __stdio_exit_handler _fwalk_sglue printf puts __sread
+    __swbuf_r __swsetup_r memcmp memset strtok __strtok_r
+    _close_r errno _impure_ptr _lseek_r _read_r _write_r
+    __errno __retarget_lock_init_recursive strcmp memcpy strlen __assert_func
+    _free_r malloc _malloc_r __malloc_lock _vfprintf_r _printf_i
+    _fflush_r fiprintf __sfvwrite_r __smakebuf_r memmove _fstat_r
+    _isatty_r _sbrk_r memchr abort _realloc_r raise
+    _kill_r _malloc_usable_size_r
 )
 
 /* Specify the memory areas */
 MEMORY
 {
-  RAM_VECTOR        (xrw) : ORIGIN = 0x20000000, LENGTH = 512 + 512 /* Bảng ngắt RAM + App Router Table (128 words) */
-  RAM_SERVICE       (xrw) : ORIGIN = 0x20000400, LENGTH = 64K - 1024 /* Vùng nhớ bất khả xâm phạm của Service */
-  RAM_APP           (xrw) : ORIGIN = 0x20010000, LENGTH = 64K       /* Vùng nhớ của User App */
+  RAM_BRIDGE        (rw)  : ORIGIN = 0x20000000, LENGTH = 8         /* 2 con trỏ bảng API (SER/APP) */
+  RAM_SERVICE       (rw)  : ORIGIN = 0x20000008, LENGTH = 64K - 8   /* Vùng nhớ bất khả xâm phạm của Service */
+  RAM_APP           (rw)  : ORIGIN = 0x20010000, LENGTH = 64K       /* Vùng nhớ của User App */
 
   FLASH_BOOTLOADER : ORIGIN = 0x08000000, LENGTH = 16K
   FLASH_META_SLOT1 : ORIGIN = 0x08004000, LENGTH = 16K
@@ -48,14 +44,27 @@ REGION_ALIAS("FLASH_APP", FLASH_APP1);
 
 _flash_start      = ORIGIN(FLASH_BOOTLOADER);
 _flash_end        = ORIGIN(FLASH_SERVICE) + LENGTH(FLASH_SERVICE);
+_boot_start       = ORIGIN(FLASH_BOOTLOADER);
+_boot_size        = LENGTH(FLASH_BOOTLOADER);
 _meta_slot1_start = ORIGIN(FLASH_META_SLOT1);
 _meta_slot1_size  = LENGTH(FLASH_META_SLOT1);
 _meta_slot2_start = ORIGIN(FLASH_META_SLOT2);
 _meta_slot2_size  = LENGTH(FLASH_META_SLOT2);
+_checkpoint_start = ORIGIN(FLASH_CHECK_POINT);
+_checkpoint_size  = LENGTH(FLASH_CHECK_POINT);
+_diff_pack_start  = ORIGIN(FLASH_DIFF_PACK);
+_diff_pack_size   = LENGTH(FLASH_DIFF_PACK);
 _slot1_start      = ORIGIN(FLASH_APP1);
 _slot1_size       = LENGTH(FLASH_APP1);
 _slot2_start      = ORIGIN(FLASH_APP2);
 _slot2_size       = LENGTH(FLASH_APP2);
+_slot3_start      = ORIGIN(FLASH_SERVICE);
+_slot3_size       = LENGTH(FLASH_SERVICE);
+
+_ram_service_start = ORIGIN(RAM_SERVICE);
+_ram_service_end   = ORIGIN(RAM_SERVICE) + LENGTH(RAM_SERVICE);
+_ram_app_start     = ORIGIN(RAM_APP);
+_ram_app_end       = ORIGIN(RAM_APP) + LENGTH(RAM_APP);
 
 /* Flash Geometry Exported Symbols for C */
 /* Highest address of the user mode stack */
@@ -85,98 +94,101 @@ SECTIONS
     . = ALIGN(4);
   } >FLASH_BOOTLOADER
 
+  /* 2 con tro bang API dong (Bootloader ghi luc khoi dong) */
+  .ram_bridge (NOLOAD) :
+  {
+    . = ALIGN(4);
+    g_serTablePtr = .;
+    . = . + 4;
+    g_appTablePtr = .;
+    . = . + 4;
+  } >RAM_BRIDGE
+
 
   /*/////////////////////////////////////// SERVICE (Sector 7) ///////////////////////////////////////*/
   .service_text :
   {
     . = ALIGN(4);
     
-    KEEP(*(.service_vector)) 
+    KEEP(*(.service_vector))
+    . = ALIGN(4);
 
-    /* 1. Thư viện Service & Driver người dùng tự viết (đổi từ user_lib sang service_lib) */
-    KEEP(*service_lib*(.text .text* .rodata .rodata*))
-    KEEP(*hook_lib*(.text .text* .rodata .rodata*))
+    KEEP(*(.ser_api_table))
+    KEEP(*bridge_ser*(.text .text* .rodata .rodata*))
 
-    /* 2. Giữ toàn bộ hàm của 17 file HAL Driver cốt lõi trên Service */
+    /* HAL Drivers (17 files) */
     KEEP(*stm32f4xx_hal.c.obj(.text .text* .rodata .rodata*))
     KEEP(*stm32f4xx_hal_cortex.c.obj(.text .text* .rodata .rodata*))
-    KEEP(*stm32f4xx_hal_rcc.c.obj(.text .text* .rodata .rodata*))
-    KEEP(*stm32f4xx_hal_rcc_ex.c.obj(.text .text* .rodata .rodata*))
-    KEEP(*stm32f4xx_hal_gpio.c.obj(.text .text* .rodata .rodata*))
+    KEEP(*stm32f4xx_hal_crc.c.obj(.text .text* .rodata .rodata*))
     KEEP(*stm32f4xx_hal_dma.c.obj(.text .text* .rodata .rodata*))
     KEEP(*stm32f4xx_hal_dma_ex.c.obj(.text .text* .rodata .rodata*))
-    KEEP(*stm32f4xx_hal_uart.c.obj(.text .text* .rodata .rodata*))
+    KEEP(*stm32f4xx_hal_exti.c.obj(.text .text* .rodata .rodata*))
     KEEP(*stm32f4xx_hal_flash.c.obj(.text .text* .rodata .rodata*))
     KEEP(*stm32f4xx_hal_flash_ex.c.obj(.text .text* .rodata .rodata*))
     KEEP(*stm32f4xx_hal_flash_ramfunc.c.obj(.text .text* .rodata .rodata*))
-    KEEP(*stm32f4xx_hal_crc.c.obj(.text .text* .rodata .rodata*))
+    KEEP(*stm32f4xx_hal_gpio.c.obj(.text .text* .rodata .rodata*))
     KEEP(*stm32f4xx_hal_pwr.c.obj(.text .text* .rodata .rodata*))
     KEEP(*stm32f4xx_hal_pwr_ex.c.obj(.text .text* .rodata .rodata*))
+    KEEP(*stm32f4xx_hal_rcc.c.obj(.text .text* .rodata .rodata*))
+    KEEP(*stm32f4xx_hal_rcc_ex.c.obj(.text .text* .rodata .rodata*))
     KEEP(*stm32f4xx_hal_tim.c.obj(.text .text* .rodata .rodata*))
     KEEP(*stm32f4xx_hal_tim_ex.c.obj(.text .text* .rodata .rodata*))
-    KEEP(*stm32f4xx_hal_exti.c.obj(.text .text* .rodata .rodata*))
+    KEEP(*stm32f4xx_hal_uart.c.obj(.text .text* .rodata .rodata*))
 
-    /* 3. Toàn bộ Kernel FreeRTOS */
+    /* FreeRTOS Kernel */
     KEEP(*FreeRTOS*(.text .text* .rodata .rodata*))
 
-    /* 5. Runtime Library Helpers (libc_nano, libg_nano, libgcc, libm) 
-     * Gom toàn bộ các hàm runtime hiện tại đang có địa chỉ trong file .map lên Service
-     */
-    /* Nhóm toán học chia 64-bit & bẫy chia 0 (libgcc.a) */
+    /* Runtime Libraries (libgcc=3, libc=47) */
     KEEP(*libgcc.a:_aeabi_uldivmod.o(.text .text*))
     KEEP(*libgcc.a:_udivmoddi4.o(.text .text*))
     KEEP(*libgcc.a:_dvmd_tls.o(.text .text*))
-
-    /* Nhóm thao tác chuỗi & bộ nhớ (libc_nano / libg_nano) */
-    KEEP(*libc_a-memcpy-stub.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-memset.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-memcmp.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-memmove.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-memchr.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-strcmp.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-strlen.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-strtok.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-strtok_r.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-atoi.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-exit.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-strtol.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-ctype_.o(.text .text* .rodata .rodata*))
-
-    /* Nhóm in ấn & định dạng Stdio Engine */
-    KEEP(*libc_a-printf.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-puts.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-fprintf.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-nano-vfprintf.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-nano-vfprintf_i.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-fvwrite.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-wbuf.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-wsetup.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-fflush.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-findfp.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-fwalk.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-printf.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-puts.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-stdio.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-makebuf.o(.text .text* .rodata .rodata*))
-
-    /* Nhóm quản lý Heap & System & Locks */
-    KEEP(*libc_a-malloc.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-mallocr.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-freer.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-reallocr.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-msizer.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-mlock.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-lock.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-sbrkr.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-wbuf.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-wsetup.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-memcmp.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-memset.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-strtok.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-strtok_r.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-closer.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-reent.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-impure.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-lseekr.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-readr.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-writer.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-closer.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-lseekr.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-errno.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-lock.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-strcmp.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-memcpy-stub.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-strlen.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-assert.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-freer.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-malloc.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-mallocr.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-mlock.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-nano-vfprintf.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-nano-vfprintf_i.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-fflush.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-fprintf.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-fvwrite.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-makebuf.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-memmove.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-fstatr.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-isattyr.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-errno.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-sbrkr.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-memchr.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-abort.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-assert.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-reallocr.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-signal.o(.text .text* .rodata .rodata*))
     KEEP(*libc_a-signalr.o(.text .text* .rodata .rodata*))
-    KEEP(*libc_a-exit.o(.text .text* .rodata .rodata*))
+    KEEP(*libc_a-msizer.o(.text .text* .rodata .rodata*))
 
     . = ALIGN(4);
   } >FLASH_SERVICE
@@ -187,88 +199,85 @@ SECTIONS
     . = ALIGN(4);
     _s_service_data = .;
 
-    /* 1. Thư viện Service & Driver người dùng tự viết (đổi từ user_lib sang service_lib) */
-    KEEP(*service_lib*(.data .data* .RamFunc .RamFunc*))
-    KEEP(*hook_lib*(.data .data* .RamFunc .RamFunc*))
+    /* HAL Drivers (17 files) */
+    KEEP(*stm32f4xx_hal.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_cortex.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_crc.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_dma.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_dma_ex.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_exti.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_flash.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_flash_ex.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_flash_ramfunc.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_gpio.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_pwr.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_pwr_ex.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_rcc.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_rcc_ex.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_tim.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_tim_ex.c.obj(.data .data* .RamFunc .RamFunc*))
+    KEEP(*stm32f4xx_hal_uart.c.obj(.data .data* .RamFunc .RamFunc*))
 
-    /* 2. Biến dữ liệu của 17 file HAL Driver cốt lõi trên Service */
-    KEEP(*stm32f4xx_hal.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_cortex.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_rcc.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_rcc_ex.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_gpio.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_dma.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_dma_ex.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_uart.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_flash.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_flash_ex.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_flash_ramfunc.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_crc.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_pwr.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_pwr_ex.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_tim.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_tim_ex.c.obj(.data .data*))
-    KEEP(*stm32f4xx_hal_exti.c.obj(.data .data*))
-
-    /* 3. Toàn bộ Kernel FreeRTOS */
+    /* FreeRTOS Kernel */
     KEEP(*FreeRTOS*(.data .data*))
 
-    /* 5. Biến toàn cục có khởi tạo của các module runtime trên */
+    /* Runtime Libraries (libgcc=3, libc=47) */
     KEEP(*libgcc.a:_aeabi_uldivmod.o(.data .data*))
     KEEP(*libgcc.a:_udivmoddi4.o(.data .data*))
     KEEP(*libgcc.a:_dvmd_tls.o(.data .data*))
-    KEEP(*libc_a-memcpy-stub.o(.data .data*))
-    KEEP(*libc_a-memset.o(.data .data*))
-    KEEP(*libc_a-memcmp.o(.data .data*))
-    KEEP(*libc_a-memmove.o(.data .data*))
-    KEEP(*libc_a-memchr.o(.data .data*))
-    KEEP(*libc_a-strcmp.o(.data .data*))
-    KEEP(*libc_a-strlen.o(.data .data*))
-    KEEP(*libc_a-strtok.o(.data .data*))
-    KEEP(*libc_a-strtok_r.o(.data .data*))
     KEEP(*libc_a-atoi.o(.data .data*))
+    KEEP(*libc_a-exit.o(.data .data*))
     KEEP(*libc_a-strtol.o(.data .data*))
     KEEP(*libc_a-ctype_.o(.data .data*))
-    KEEP(*libc_a-printf.o(.data .data*))
-    KEEP(*libc_a-puts.o(.data .data*))
-    KEEP(*libc_a-fprintf.o(.data .data*))
-    KEEP(*libc_a-nano-vfprintf.o(.data .data*))
-    KEEP(*libc_a-nano-vfprintf_i.o(.data .data*))
-    KEEP(*libc_a-fvwrite.o(.data .data*))
-    KEEP(*libc_a-wbuf.o(.data .data*))
-    KEEP(*libc_a-wsetup.o(.data .data*))
-    KEEP(*libc_a-fflush.o(.data .data*))
     KEEP(*libc_a-findfp.o(.data .data*))
     KEEP(*libc_a-fwalk.o(.data .data*))
+    KEEP(*libc_a-printf.o(.data .data*))
+    KEEP(*libc_a-puts.o(.data .data*))
     KEEP(*libc_a-stdio.o(.data .data*))
-    KEEP(*libc_a-makebuf.o(.data .data*))
-    KEEP(*libc_a-malloc.o(.data .data*))
-    KEEP(*libc_a-mallocr.o(.data .data*))
-    KEEP(*libc_a-freer.o(.data .data*))
-    KEEP(*libc_a-reallocr.o(.data .data*))
-    KEEP(*libc_a-msizer.o(.data .data*))
-    KEEP(*libc_a-mlock.o(.data .data*))
-    KEEP(*libc_a-lock.o(.data .data*))
-    KEEP(*libc_a-sbrkr.o(.data .data*))
-    KEEP(*libc_a-readr.o(.data .data*))
-    KEEP(*libc_a-writer.o(.data .data*))
+    KEEP(*libc_a-wbuf.o(.data .data*))
+    KEEP(*libc_a-wsetup.o(.data .data*))
+    KEEP(*libc_a-memcmp.o(.data .data*))
+    KEEP(*libc_a-memset.o(.data .data*))
+    KEEP(*libc_a-strtok.o(.data .data*))
+    KEEP(*libc_a-strtok_r.o(.data .data*))
     KEEP(*libc_a-closer.o(.data .data*))
-    KEEP(*libc_a-lseekr.o(.data .data*))
-    KEEP(*libc_a-fstatr.o(.data .data*))
-    KEEP(*libc_a-isattyr.o(.data .data*))
     KEEP(*libc_a-reent.o(.data .data*))
     KEEP(*libc_a-impure.o(.data .data*))
+    KEEP(*libc_a-lseekr.o(.data .data*))
+    KEEP(*libc_a-readr.o(.data .data*))
+    KEEP(*libc_a-writer.o(.data .data*))
     KEEP(*libc_a-errno.o(.data .data*))
-    KEEP(*libc_a-abort.o(.data .data*))
+    KEEP(*libc_a-lock.o(.data .data*))
+    KEEP(*libc_a-strcmp.o(.data .data*))
+    KEEP(*libc_a-memcpy-stub.o(.data .data*))
+    KEEP(*libc_a-strlen.o(.data .data*))
     KEEP(*libc_a-assert.o(.data .data*))
+    KEEP(*libc_a-freer.o(.data .data*))
+    KEEP(*libc_a-malloc.o(.data .data*))
+    KEEP(*libc_a-mallocr.o(.data .data*))
+    KEEP(*libc_a-mlock.o(.data .data*))
+    KEEP(*libc_a-nano-vfprintf.o(.data .data*))
+    KEEP(*libc_a-nano-vfprintf_i.o(.data .data*))
+    KEEP(*libc_a-fflush.o(.data .data*))
+    KEEP(*libc_a-fprintf.o(.data .data*))
+    KEEP(*libc_a-fvwrite.o(.data .data*))
+    KEEP(*libc_a-makebuf.o(.data .data*))
+    KEEP(*libc_a-memmove.o(.data .data*))
+    KEEP(*libc_a-fstatr.o(.data .data*))
+    KEEP(*libc_a-isattyr.o(.data .data*))
+    KEEP(*libc_a-sbrkr.o(.data .data*))
+    KEEP(*libc_a-memchr.o(.data .data*))
+    KEEP(*libc_a-abort.o(.data .data*))
+    KEEP(*libc_a-reallocr.o(.data .data*))
     KEEP(*libc_a-signal.o(.data .data*))
     KEEP(*libc_a-signalr.o(.data .data*))
-    KEEP(*libc_a-exit.o(.data .data*))
+    KEEP(*libc_a-msizer.o(.data .data*))
 
     . = ALIGN(4);
     _e_service_data = .;
   } >RAM_SERVICE AT> FLASH_SERVICE
   _si_service_data = LOADADDR(.service_data);
+  _service_size = ALIGN(LOADADDR(.service_data) + SIZEOF(.service_data) - ORIGIN(FLASH_SERVICE), 4);
 
   /* Biến bằng 0 (.bss) của Service */
   .service_bss (NOLOAD) :
@@ -276,83 +285,79 @@ SECTIONS
     . = ALIGN(4);
     _s_service_bss = .;
 
-    /* 1. Thư viện Service & Driver người dùng tự viết (đổi từ user_lib sang service_lib) */
-    KEEP(*service_lib*(.bss .bss* COMMON))
-    KEEP(*hook_lib*(.bss .bss* COMMON))
-
-    /* 2. Biến bss của 17 file HAL Driver cốt lõi trên Service */
+    /* HAL Drivers (17 files) */
     KEEP(*stm32f4xx_hal.c.obj(.bss .bss* COMMON))
     KEEP(*stm32f4xx_hal_cortex.c.obj(.bss .bss* COMMON))
-    KEEP(*stm32f4xx_hal_rcc.c.obj(.bss .bss* COMMON))
-    KEEP(*stm32f4xx_hal_rcc_ex.c.obj(.bss .bss* COMMON))
-    KEEP(*stm32f4xx_hal_gpio.c.obj(.bss .bss* COMMON))
+    KEEP(*stm32f4xx_hal_crc.c.obj(.bss .bss* COMMON))
     KEEP(*stm32f4xx_hal_dma.c.obj(.bss .bss* COMMON))
     KEEP(*stm32f4xx_hal_dma_ex.c.obj(.bss .bss* COMMON))
-    KEEP(*stm32f4xx_hal_uart.c.obj(.bss .bss* COMMON))
+    KEEP(*stm32f4xx_hal_exti.c.obj(.bss .bss* COMMON))
     KEEP(*stm32f4xx_hal_flash.c.obj(.bss .bss* COMMON))
     KEEP(*stm32f4xx_hal_flash_ex.c.obj(.bss .bss* COMMON))
     KEEP(*stm32f4xx_hal_flash_ramfunc.c.obj(.bss .bss* COMMON))
-    KEEP(*stm32f4xx_hal_crc.c.obj(.bss .bss* COMMON))
+    KEEP(*stm32f4xx_hal_gpio.c.obj(.bss .bss* COMMON))
     KEEP(*stm32f4xx_hal_pwr.c.obj(.bss .bss* COMMON))
     KEEP(*stm32f4xx_hal_pwr_ex.c.obj(.bss .bss* COMMON))
+    KEEP(*stm32f4xx_hal_rcc.c.obj(.bss .bss* COMMON))
+    KEEP(*stm32f4xx_hal_rcc_ex.c.obj(.bss .bss* COMMON))
     KEEP(*stm32f4xx_hal_tim.c.obj(.bss .bss* COMMON))
     KEEP(*stm32f4xx_hal_tim_ex.c.obj(.bss .bss* COMMON))
-    KEEP(*stm32f4xx_hal_exti.c.obj(.bss .bss* COMMON))
+    KEEP(*stm32f4xx_hal_uart.c.obj(.bss .bss* COMMON))
 
-    /* 3. Toàn bộ Kernel FreeRTOS */
+    /* FreeRTOS Kernel */
     KEEP(*FreeRTOS*(.bss .bss* COMMON))
-    
-    /* 5. Biến toàn cục bằng 0 của các module runtime trên */
+
+    /* Runtime Libraries (libgcc=3, libc=47) */
     KEEP(*libgcc.a:_aeabi_uldivmod.o(.bss .bss* COMMON))
     KEEP(*libgcc.a:_udivmoddi4.o(.bss .bss* COMMON))
     KEEP(*libgcc.a:_dvmd_tls.o(.bss .bss* COMMON))
-    KEEP(*libc_a-memcpy-stub.o(.bss .bss* COMMON))
-    KEEP(*libc_a-memset.o(.bss .bss* COMMON))
-    KEEP(*libc_a-memcmp.o(.bss .bss* COMMON))
-    KEEP(*libc_a-memmove.o(.bss .bss* COMMON))
-    KEEP(*libc_a-memchr.o(.bss .bss* COMMON))
-    KEEP(*libc_a-strcmp.o(.bss .bss* COMMON))
-    KEEP(*libc_a-strlen.o(.bss .bss* COMMON))
-    KEEP(*libc_a-strtok.o(.bss .bss* COMMON))
-    KEEP(*libc_a-strtok_r.o(.bss .bss* COMMON))
     KEEP(*libc_a-atoi.o(.bss .bss* COMMON))
+    KEEP(*libc_a-exit.o(.bss .bss* COMMON))
     KEEP(*libc_a-strtol.o(.bss .bss* COMMON))
     KEEP(*libc_a-ctype_.o(.bss .bss* COMMON))
-    KEEP(*libc_a-printf.o(.bss .bss* COMMON))
-    KEEP(*libc_a-puts.o(.bss .bss* COMMON))
-    KEEP(*libc_a-fprintf.o(.bss .bss* COMMON))
-    KEEP(*libc_a-nano-vfprintf.o(.bss .bss* COMMON))
-    KEEP(*libc_a-nano-vfprintf_i.o(.bss .bss* COMMON))
-    KEEP(*libc_a-fvwrite.o(.bss .bss* COMMON))
-    KEEP(*libc_a-wbuf.o(.bss .bss* COMMON))
-    KEEP(*libc_a-wsetup.o(.bss .bss* COMMON))
-    KEEP(*libc_a-fflush.o(.bss .bss* COMMON))
     KEEP(*libc_a-findfp.o(.bss .bss* COMMON))
     KEEP(*libc_a-fwalk.o(.bss .bss* COMMON))
+    KEEP(*libc_a-printf.o(.bss .bss* COMMON))
+    KEEP(*libc_a-puts.o(.bss .bss* COMMON))
     KEEP(*libc_a-stdio.o(.bss .bss* COMMON))
-    KEEP(*libc_a-makebuf.o(.bss .bss* COMMON))
-    KEEP(*libc_a-malloc.o(.bss .bss* COMMON))
-    KEEP(*libc_a-mallocr.o(.bss .bss* COMMON))
-    KEEP(*libc_a-freer.o(.bss .bss* COMMON))
-    KEEP(*libc_a-reallocr.o(.bss .bss* COMMON))
-    KEEP(*libc_a-msizer.o(.bss .bss* COMMON))
-    KEEP(*libc_a-mlock.o(.bss .bss* COMMON))
-    KEEP(*libc_a-lock.o(.bss .bss* COMMON))
-    KEEP(*libc_a-sbrkr.o(.bss .bss* COMMON))
-    KEEP(*libc_a-readr.o(.bss .bss* COMMON))
-    KEEP(*libc_a-writer.o(.bss .bss* COMMON))
+    KEEP(*libc_a-wbuf.o(.bss .bss* COMMON))
+    KEEP(*libc_a-wsetup.o(.bss .bss* COMMON))
+    KEEP(*libc_a-memcmp.o(.bss .bss* COMMON))
+    KEEP(*libc_a-memset.o(.bss .bss* COMMON))
+    KEEP(*libc_a-strtok.o(.bss .bss* COMMON))
+    KEEP(*libc_a-strtok_r.o(.bss .bss* COMMON))
     KEEP(*libc_a-closer.o(.bss .bss* COMMON))
-    KEEP(*libc_a-lseekr.o(.bss .bss* COMMON))
-    KEEP(*libc_a-fstatr.o(.bss .bss* COMMON))
-    KEEP(*libc_a-isattyr.o(.bss .bss* COMMON))
     KEEP(*libc_a-reent.o(.bss .bss* COMMON))
     KEEP(*libc_a-impure.o(.bss .bss* COMMON))
+    KEEP(*libc_a-lseekr.o(.bss .bss* COMMON))
+    KEEP(*libc_a-readr.o(.bss .bss* COMMON))
+    KEEP(*libc_a-writer.o(.bss .bss* COMMON))
     KEEP(*libc_a-errno.o(.bss .bss* COMMON))
-    KEEP(*libc_a-abort.o(.bss .bss* COMMON))
+    KEEP(*libc_a-lock.o(.bss .bss* COMMON))
+    KEEP(*libc_a-strcmp.o(.bss .bss* COMMON))
+    KEEP(*libc_a-memcpy-stub.o(.bss .bss* COMMON))
+    KEEP(*libc_a-strlen.o(.bss .bss* COMMON))
     KEEP(*libc_a-assert.o(.bss .bss* COMMON))
+    KEEP(*libc_a-freer.o(.bss .bss* COMMON))
+    KEEP(*libc_a-malloc.o(.bss .bss* COMMON))
+    KEEP(*libc_a-mallocr.o(.bss .bss* COMMON))
+    KEEP(*libc_a-mlock.o(.bss .bss* COMMON))
+    KEEP(*libc_a-nano-vfprintf.o(.bss .bss* COMMON))
+    KEEP(*libc_a-nano-vfprintf_i.o(.bss .bss* COMMON))
+    KEEP(*libc_a-fflush.o(.bss .bss* COMMON))
+    KEEP(*libc_a-fprintf.o(.bss .bss* COMMON))
+    KEEP(*libc_a-fvwrite.o(.bss .bss* COMMON))
+    KEEP(*libc_a-makebuf.o(.bss .bss* COMMON))
+    KEEP(*libc_a-memmove.o(.bss .bss* COMMON))
+    KEEP(*libc_a-fstatr.o(.bss .bss* COMMON))
+    KEEP(*libc_a-isattyr.o(.bss .bss* COMMON))
+    KEEP(*libc_a-sbrkr.o(.bss .bss* COMMON))
+    KEEP(*libc_a-memchr.o(.bss .bss* COMMON))
+    KEEP(*libc_a-abort.o(.bss .bss* COMMON))
+    KEEP(*libc_a-reallocr.o(.bss .bss* COMMON))
     KEEP(*libc_a-signal.o(.bss .bss* COMMON))
     KEEP(*libc_a-signalr.o(.bss .bss* COMMON))
-    KEEP(*libc_a-exit.o(.bss .bss* COMMON))
+    KEEP(*libc_a-msizer.o(.bss .bss* COMMON))
 
     . = ALIGN(4);
     _e_service_bss = .;
@@ -363,24 +368,19 @@ SECTIONS
 
   /*/////////////////////////////////////// app ///////////////////////////////////////*/
   /* The startup code goes first into FLASH */
-    .isr_vector :
+  .isr_vector :
   {
     . = ALIGN(512);
-    _s_ram_vector = .;         /* Tạo nhãn đầu RAM_VECTOR cho Bootloader dùng */
     KEEP(*(.isr_vector))
     . = ALIGN(512);
-    _e_ram_vector = .;         
-  } >RAM_VECTOR AT> FLASH_APP
+  } >FLASH_APP
 
-  /* Bảng Vector Hàm của App: 128 words = 512 bytes (0x20000200 - 0x200003FF) */
-  .app_vector :
+  .app_api_table :
   {
-    . = ALIGN(256);
-    _s_ram_app_vector = .;     /* Tạo nhãn RAM đầu bảng Router (0x20000200) */
-    KEEP(*(.app_vector))
-    . = ALIGN(512);
-    _e_ram_app_vector = .;     /* Nhãn RAM kết thúc (0x20000400) */
-  } >RAM_VECTOR AT> FLASH_APP
+    . = ALIGN(4);
+    KEEP(*(.app_api_table))
+    . = ALIGN(4);
+  } >FLASH_APP
 
 
   .ARM.extab (READONLY) : /* The "READONLY" keyword is only supported in GCC11 and later, remove it if using GCC10 or earlier. */
@@ -560,28 +560,36 @@ SECTIONS
     .app1_metadata :
     {
       . = ALIGN(4);
-      /* Slot 1: Metadata xuất xưởng (Sector 1) */
+      /* Ping-Pong BootMetaTable xuat xuong (Sector 1, 128 bytes; Sector 2 trong 0xFF) */
       FILL(0xFF);
-      . = . + 32;           /* 32 byte hash = 0xFF (offset 0..31) */
-      BYTE(0xFF);           /* boot_count = 0xFF (offset 32) */
-      BYTE(0xFC);           /* state = 0xFC (offset 33) */
-      . = . + 2;            /* 2 bytes padding (offset 34..35) */
-      LONG(_app_size);      /* image_size 32-bit (offset 36..39) */
+      LONG(0x4D455441);     /* magic = "META" (offset 0..3) */
+      LONG(1);              /* seq_num = 1    (offset 4..7) */
+
+      /* slots[0]: Sector 5 - Factory App */
+      . = . + 32;           /* sha256 = 0xFF */
+      BYTE(0xFF);           /* boot_count */
+      BYTE(0xFC);           /* state = STATE_STABLE */
+      BYTE(0x01);           /* type = SLOT_TYPE_APP */
+      BYTE(0xFF);           /* reserved */
+      LONG(_app_size);      /* image_size */
+
+      /* slots[1]: Sector 6 - Empty */
+      . = . + 32;           /* sha256 = 0xFF */
+      BYTE(0xFF);           /* boot_count */
+      BYTE(0xFF);           /* state = STATE_ERASED */
+      BYTE(0xFF);           /* type = SLOT_TYPE_EMPTY */
+      BYTE(0xFF);           /* reserved */
+      LONG(0);              /* image_size */
+
+      /* slots[2]: Sector 7 - Factory Service */
+      . = . + 32;           /* sha256 = 0xFF */
+      BYTE(0xFF);           /* boot_count */
+      BYTE(0xFC);           /* state = STATE_STABLE */
+      BYTE(0x02);           /* type = SLOT_TYPE_SERVICE */
+      BYTE(0xFF);           /* reserved */
+      LONG(_service_size);  /* image_size */
       . = ALIGN(4);
     } >FLASH_META_SLOT1
-
-    .app2_metadata :
-    {
-      . = ALIGN(4);
-      /* Slot 2: Metadata xuất xưởng (Sector 2) */
-      FILL(0xFF);
-      . = . + 32;           /* 32 byte hash = 0xFF (offset 0..31) */
-      BYTE(0xFF);           /* boot_count = 0xFF (offset 32) */
-      BYTE(0xFC);           /* state = 0xFC (offset 33) */
-      . = . + 2;            /* 2 bytes padding (offset 34..35) */
-      LONG(_app_size);      /* image_size 32-bit (offset 36..39) */
-      . = ALIGN(4);
-    } >FLASH_META_SLOT2
 
 
 }
@@ -603,3 +611,8 @@ NOCROSSREFS_TO(.text         .service_text .service_data .service_bss)
 NOCROSSREFS_TO(.rodata       .service_text .service_data .service_bss)
 NOCROSSREFS_TO(.data         .service_text .service_data .service_bss)
 NOCROSSREFS_TO(.bss          .service_text .service_data .service_bss)
+
+/* 3. Cấm App chứa bất kỳ địa chỉ trực tiếp nào của Service */
+NOCROSSREFS_TO(.service_text .isr_vector .app_api_table .text .rodata .data .bss)
+NOCROSSREFS_TO(.service_data .isr_vector .app_api_table .text .rodata .data .bss)
+NOCROSSREFS_TO(.service_bss  .isr_vector .app_api_table .text .rodata .data .bss)

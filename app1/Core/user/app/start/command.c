@@ -4,6 +4,7 @@
 #include "driver/flash/drvflash.h"
 #include "service/cli/serCli.h"
 #include "service/logging/serLog.h"
+#include "service/ota/serota.h"
 
 
 extern drvuart_Handle uartHandleDebug; // Declare the debug UART handle as external
@@ -15,6 +16,7 @@ sercli_Status cmdTest(const uint8_t argc, const char * const argv[]);
 sercli_Status cmdFlashErase(const uint8_t argc, const char * const argv[]);
 sercli_Status cmdFlashWrite(const uint8_t argc, const char * const argv[]);
 sercli_Status cmdFlashGetInfo(const uint8_t argc, const char * const argv[]);
+sercli_Status cmdOtaSend(const uint8_t argc, const char * const argv[]);
 
 const sercli_CommandStruct command_list[] = {
     {"help", cmdHelp, "Display this help message"},
@@ -22,6 +24,7 @@ const sercli_CommandStruct command_list[] = {
     {"flash_erase", cmdFlashErase, "Erase a specific flash sector. Usage: flash_erase <sector_number>"},
     {"flash_write", cmdFlashWrite, "Write data to a specific flash sector. Usage: flash_write <sector_number> <data>"},
     {"flash_get_info", cmdFlashGetInfo, "Get information about a specific flash sector. Usage: flash_get_info <sector_number>"},
+    {"ota_send", cmdOtaSend, "Send firmware sector via OTA. Usage: ota_send <sector_5_to_7>"},
     {NULL, NULL, NULL} // Null-terminated list
 };
 
@@ -120,6 +123,24 @@ sercli_Status cmdFlashGetInfo(const uint8_t argc, const char * const argv[])
         return sercli_OK;
     } else {
         printf("Failed to get info for sector %d. Error code: %d\n", sector, status);
+        return sercli_ERROR;
+    }
+}
+
+sercli_Status cmdOtaSend(const uint8_t argc, const char * const argv[])
+{
+    if (argc != 2) {
+        printf("Usage: ota_send <sector_5_to_7>\n");
+        return sercli_ERROR;
+    }
+
+    uint8_t sector = (uint8_t)atoi(argv[1]);
+    serota_Status status = serota_MasterUpdate(sector, 3000U);
+    if (status == serota_OK) {
+        printf("OTA send sector %d OK.\n", sector);
+        return sercli_OK;
+    } else {
+        printf("OTA send sector %d ERROR.\n", sector);
         return sercli_ERROR;
     }
 }

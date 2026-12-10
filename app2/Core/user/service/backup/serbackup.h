@@ -9,14 +9,16 @@
 #include "stdint.h"
 
 
-#define SERBACKUP_MAX_INDEX_TABLE 16 // đơn vị word 32 bit
-#define SERBACKUP_MAX_DATA_LENGTH 8 // đơn vị word 32 bit
-#define SERBACKUP_MAX_STEP 10 
+#define SERBACKUP_MAX_INDEX_TABLE 16U // số lượng ID tối đa
+#define SERBACKUP_MAX_DATA_LENGTH 48U // đơn vị bytes (tối đa 48 bytes = 12 words)
+#define SERBACKUP_MAX_DATA_WORDS  ((SERBACKUP_MAX_DATA_LENGTH + 3U) / 4U)
+#define SERBACKUP_MAX_STEP 10U
 /*
     Số bước chia đôi tối đa: k = log2(SERBACKUP_SIZE_SECTOR / cua_so_quet)
-    cua_so_quet = (4 + SERBACKUP_MAX_DATA_LENGTH*4 + 4) + 8 ; // đơn vị bytes
+    cua_so_quet = (4 + SERBACKUP_MAX_DATA_WORDS*4 + 4) + 8 ; // đơn vị bytes
     4 bytes: header (magic + id_data + length)
-    SERBACKUP_MAX_DATA_LENGTH*4 bytes: payload (max data)
+    SERBACKUP_MAX_DATA_WORDS*4 bytes: payload đã căn chẵn 4-byte (max data)
+    4 bytes: CRC-32
     8 bytes: dự phòng (padding)
 */
 
@@ -36,13 +38,13 @@ typedef enum {
 typedef struct {
     uint8_t  magic;     // 0xB1 (nhận diện bản ghi)
     uint8_t  id_data;   // Hỗ trợ tối đa 256 loại ID (0 - 255)
-    uint16_t length;    // Độ dài payload
+    uint16_t length;    // Độ dài payload thực tế (đơn vị bytes)
 } serbackup_Header;     // Tổng đúng 4 bytes 
 
 serbackup_Status serbackup_Init(void);
 serbackup_Status serbackup_DeInit(void);
 serbackup_Status serbackup_CheckHealth(void);
-serbackup_Status serbackup_SaveCheckpoint(uint8_t id_data, uint32_t *data, uint32_t length_index, uint32_t timeout);
-serbackup_Status serbackup_LoadCheckpoint(uint8_t id_data, uint32_t *data, uint32_t length_index, uint32_t timeout);
+serbackup_Status serbackup_SaveCheckpoint(uint8_t id_data, const uint8_t *data, uint16_t size, uint32_t timeout);
+serbackup_Status serbackup_LoadCheckpoint(uint8_t id_data, uint8_t *data, uint16_t size, uint32_t timeout);
 
 #endif // __SERBACKUP_H

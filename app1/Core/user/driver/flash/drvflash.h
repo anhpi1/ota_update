@@ -32,7 +32,7 @@ drvflash_Status drvflash_CheckHealth(void);
 drvflash_Status drvflash_Unlock(uint8_t sector, uint32_t timeout);
 drvflash_Status drvflash_Lock(uint8_t sector);
 drvflash_Status drvflash_Erase(uint8_t sector, uint32_t timeout);
-drvflash_Status drvflash_Write(uint8_t sector, uint8_t *data, uint32_t size,uint32_t timeout);
+drvflash_Status drvflash_Write(uint8_t sector, const uint8_t *data, uint32_t size,uint32_t timeout);
 drvflash_Status drvflash_GetSectorInfo(uint8_t sector, drvflash_SectorInfo *info);
 drvflash_Status drvflash_SetWritePtr(uint8_t sector, uint32_t address);
 
